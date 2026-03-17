@@ -38,7 +38,8 @@ CALIB_DURATION    = 1.0
 MAX_DELAY_SAMPLES = 8000
 
 # ---- 直接呼びかけキーワード ----
-DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん"]
+DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん", "脱い", "縫い", "抜い", "塗い"]
+#DIRECT_CALL_KEYWORDS = ["みこと", "みことちゃん"," 美琴ちゃん"," 美琴"]
 
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
@@ -527,39 +528,51 @@ async def main():
                 angle   = mic_tuning.direction
                 speaker = get_speaker_from_angle(angle)
 
-                # AI発話中はpartialでも即カットイン判定
-                if ai_speaking and result.is_partial:
-                    if len(user_text) >= CUTIN_MIN_CHARS:
-                        print(f"\n✂️ partial検出でカットイン: {user_text}")
-                        do_cutin()
+                if result.is_partial:
+                    # 話している最中はタイマーをリセット（割り込み防止）
+                    last_utterance_time = time.time()
+                    # AI発話中はカットイン判定
+                    if ai_speaking:
+                        if len(user_text) >= CUTIN_MIN_CHARS:
+                            print(f"\n✂️ partial検出でカットイン: {user_text}")
+                            do_cutin()
                     return
 
-                if not result.is_partial:
-                    if ai_speaking:
-                        if len(user_text) < CUTIN_MIN_CHARS:
-                            print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
-                            return
-                        print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
-                        do_cutin()
-                        await loop.run_in_executor(
-                            None, call_bedrock_and_speak, user_text, speaker
-                        )
+                # 以下は確定テキストのみ
+                if ai_speaking:
+                    if len(user_text) < CUTIN_MIN_CHARS:
+                        print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
                         return
+                    print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
+                    do_cutin()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
 
-                    # 通常の発言処理
-                    print(f"\n👤 [{speaker} {angle}°]: {user_text}")
-                    last_utterance_time = time.time()
+                print(f"\n👤 [{speaker} {angle}°]: {user_text}")
+                last_utterance_time = time.time()
 
-                    if is_direct_call(user_text):
-                        print("📣 直接呼びかけを検出")
-                        with buffer_lock:
-                            conversation_buffer.clear()
-                        await loop.run_in_executor(
-                            None, call_bedrock_and_speak, user_text, speaker
-                        )
-                    else:
-                        add_to_buffer(speaker, user_text)
-                        add_history("user", f"[{speaker}] {user_text}")
+                if is_direct_call(user_text):
+                    print("📣 直接呼びかけを検出")
+                    with buffer_lock:
+                        conversation_buffer.clear()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                else:
+                    add_to_buffer(speaker, user_text)
+                    add_history("user", f"[{speaker}] {user_text}")
+
+
+
+
+
+
+
+
+
+
 
     await asyncio.gather(
         send_audio(),
