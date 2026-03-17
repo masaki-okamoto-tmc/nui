@@ -1,0 +1,570 @@
+# nui_cutin.py
+import asyncio
+import sounddevice as sd
+import numpy as np
+import boto3
+import json
+import threading
+import queue
+import os
+import time
+import usb.core
+import usb.util
+from tuning import Tuning
+from amazon_transcribe.client import TranscribeStreamingClient
+from amazon_transcribe.auth import StaticCredentialResolver
+from amazon_transcribe.handlers import TranscriptResultStreamHandler
+from amazon_transcribe.model import TranscriptEvent
+
+# ---- 設定 ----
+RESPEAKER_INDEX   = 0
+SAMPLE_RATE       = 16000
+CHANNELS          = 6
+CHUNK_SIZE        = 1024
+REGION            = "ap-northeast-1"
+AWS_PROFILE       = "toro"
+MODEL_ID          = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
+VOICE_ID          = "Kazuha"
+SENTENCE_ENDINGS  = ("。", "、", "？", "！", "?", "!", "\n")
+VOLUME            = 3.0
+MIN_CHARS         = 15
+CUTIN_MIN_CHARS   = 10
+SILENCE_THRESHOLD = 2.5
+BUFFER_MAX        = 10
+
+# ---- エコーキャンセル設定 ----
+CUTIN_THRESHOLD   = 0.7
+CALIB_DURATION    = 1.0
+MAX_DELAY_SAMPLES = 8000
+
+# ---- 直接呼びかけキーワード ----
+DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん"]
+
+# ---- システムプロンプト ----
+SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
+五島弁で親しみやすく、簡潔に日本語の会話文で答えてください。
+番号付きリストや箇条書きは使わず、自然な話し言葉で答えてください。
+車内の全員の会話を把握した上で各話者に適切に応答してください。
+AIとしての自己紹介を求められたら「ぬい」または「ぬいちゃん」と名乗ってください。"""
+
+JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
+車内の会話を聞いて、自分が介入すべきかどうかを判断してください。
+
+【介入すべき場合（積極的に介入してください）】
+- 「ぬい」「ぬいちゃん」など直接話しかけられた
+- 観光・移動・食事・天気・五島の情報など関連する話題
+- 困っている様子があり自分が助けになれる（怪我・体調不良・迷子など）
+- 車で待つ・歩けないなど行動に関わる話題
+- 会話が一段落して自分の一言が場を助けられる
+
+【介入すべきでない場合】
+- 完全に個人的な話で観光と無関係
+- すでに解決済みで追加情報不要
+
+判断に迷ったら介入してください。
+必ずJSON形式のみで返答してください。前置きや説明は不要です。
+{
+  "should_respond": true または false,
+  "response": "介入する場合の発言内容。五島弁で親しみやすく。しない場合は空文字"
+}"""
+
+# ---- 話者角度定義 ----
+SPEAKER_ZONES = [
+    ("後部右",  271,  22),
+    ("運転席",   23,  92),
+    ("助手席",   93, 180),
+    ("後部左",  181, 270),
+]
+
+def get_speaker_from_angle(angle):
+    for name, low, high in SPEAKER_ZONES:
+        if low <= high:
+            if low <= angle <= high:
+                return name
+        else:
+            if angle >= low or angle <= high:
+                return name
+    return "不明"
+
+# ---- 会話履歴管理 ----
+MAX_HISTORY  = 20
+HISTORY_DIR  = "history"
+HISTORY_FILE = os.path.join(HISTORY_DIR, "shared.json")
+
+os.makedirs(HISTORY_DIR, exist_ok=True)
+
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return []
+
+def save_history(history):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+
+conversation_history = load_history()
+
+def add_history(role, content):
+    conversation_history.append({"role": role, "content": content})
+    while len(conversation_history) > MAX_HISTORY * 2:
+        conversation_history.pop(0)
+        conversation_history.pop(0)
+    save_history(conversation_history)
+
+# ---- 会話バッファ（無音判定用） ----
+conversation_buffer = []
+last_utterance_time = time.time()
+buffer_lock         = threading.Lock()
+
+def add_to_buffer(speaker, text):
+    with buffer_lock:
+        conversation_buffer.append(f"{speaker}: {text}")
+        if len(conversation_buffer) > BUFFER_MAX:
+            conversation_buffer.pop(0)
+
+# ---- ReSpeaker初期化 ----
+VENDOR_ID  = 0x2886
+PRODUCT_ID = 0x0018
+
+def init_respeaker():
+    dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
+    if not dev:
+        raise RuntimeError("ReSpeaker が見つかりません")
+    return Tuning(dev)
+
+# ---- エコーキャンセラー ----
+class EchoCanceller:
+    def __init__(self):
+        self.delay_samples = 0
+        self.attenuation   = 0.0
+        self.ref_buffer    = np.zeros(MAX_DELAY_SAMPLES, dtype=np.float32)
+        self.calibrated    = False
+        self.lock          = threading.Lock()
+
+    def calibrate(self):
+        print("\n🔧 エコーキャンセルキャリブレーション開始...")
+        n_samples = int(SAMPLE_RATE * CALIB_DURATION)
+        t         = np.linspace(0, CALIB_DURATION, n_samples)
+        test_tone = (np.sin(2 * np.pi * 1000 * t) * 0.3).astype(np.float32)
+        recorded  = np.zeros(n_samples + MAX_DELAY_SAMPLES, dtype=np.float32)
+        rec_idx   = [0]
+
+        def rec_callback(indata, frames, time_info, status):
+            mono = indata[:, 0]
+            end  = min(rec_idx[0] + frames, len(recorded))
+            recorded[rec_idx[0]:end] = mono[:end - rec_idx[0]]
+            rec_idx[0] = end
+
+        with sd.InputStream(
+            device=RESPEAKER_INDEX,
+            channels=CHANNELS,
+            samplerate=SAMPLE_RATE,
+            dtype="float32",
+            callback=rec_callback,
+        ):
+            sd.play(test_tone, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
+            sd.wait()
+            time.sleep(0.3)
+
+        rec_segment = recorded[:n_samples + MAX_DELAY_SAMPLES]
+        correlation = np.correlate(rec_segment, test_tone, mode="valid")
+        delay       = int(np.argmax(np.abs(correlation)))
+        delay       = min(delay, MAX_DELAY_SAMPLES)
+
+        if delay < len(rec_segment) - len(test_tone):
+            rec_aligned = rec_segment[delay:delay + n_samples]
+            attenuation = (np.max(np.abs(rec_aligned)) / np.max(np.abs(test_tone))
+                          if np.max(np.abs(test_tone)) > 0 else 0.0)
+        else:
+            attenuation = 0.0
+
+        with self.lock:
+            self.delay_samples = delay
+            self.attenuation   = attenuation
+            self.calibrated    = True
+
+        print(f"✅ キャリブレーション完了: 遅延={delay}サンプル({delay/SAMPLE_RATE*1000:.1f}ms) 減衰={attenuation:.3f}")
+
+    def update_ref(self, play_audio):
+        with self.lock:
+            n = len(play_audio)
+            self.ref_buffer = np.roll(self.ref_buffer, -n)
+            self.ref_buffer[-min(n, len(self.ref_buffer)):] = play_audio[:min(n, len(self.ref_buffer))]
+
+    def cancel(self, mic_audio):
+        if not self.calibrated:
+            return mic_audio
+        with self.lock:
+            delay = self.delay_samples
+            att   = self.attenuation
+        if att == 0.0:
+            return mic_audio
+        ref       = np.roll(self.ref_buffer, delay)[-len(mic_audio):]
+        cancelled = mic_audio - ref * att
+        return cancelled
+
+    def detect_cutin(self, mic_audio):
+        cancelled = self.cancel(mic_audio)
+        volume    = float(np.abs(cancelled).mean())
+        return volume > CUTIN_THRESHOLD, volume
+
+# ---- グローバル状態 ----
+echo_canceller = EchoCanceller()
+play_queue     = queue.Queue()
+ai_speaking    = False
+cutin_detected = False
+
+# ---- AWS認証 ----
+def get_credentials():
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    creds   = session.get_credentials().get_frozen_credentials()
+    return creds.access_key, creds.secret_key, creds.token
+
+# ---- 再生スレッド ----
+def playback_worker():
+    global ai_speaking
+    while True:
+        item = play_queue.get()
+        if item is None:
+            continue
+        audio, is_last = item
+        ai_speaking = True
+        echo_canceller.update_ref(audio)
+        sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
+        sd.wait()
+        if is_last and play_queue.empty():
+            ai_speaking = False
+
+# ---- カットイン処理 ----
+def do_cutin():
+    global ai_speaking, cutin_detected
+    if not ai_speaking:
+        return
+    print("\n✂️ カットイン検出！再生を停止します")
+    ai_speaking    = False
+    cutin_detected = False
+    while not play_queue.empty():
+        try:
+            play_queue.get_nowait()
+        except queue.Empty:
+            break
+    try:
+        sd.stop()
+    except Exception:
+        pass
+
+# ---- Pollyで音声合成してキューに積む ----
+def enqueue_speech(text, polly_client, is_last=False):
+    if not text.strip():
+        return
+    response = polly_client.synthesize_speech(
+        Text=text,
+        OutputFormat="pcm",
+        SampleRate=str(SAMPLE_RATE),
+        VoiceId=VOICE_ID,
+        Engine="neural",
+        LanguageCode="ja-JP",
+    )
+    pcm_data = response["AudioStream"].read()
+    audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+    audio    = np.clip(audio * VOLUME, -1.0, 1.0)
+    play_queue.put((audio, is_last))
+
+# ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
+def call_bedrock_and_speak(user_text, speaker):
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    bedrock = session.client("bedrock-runtime", region_name=REGION)
+    polly   = session.client("polly", region_name=REGION)
+
+    labeled_text = f"[{speaker}] {user_text}"
+    add_history("user", labeled_text)
+
+    body = json.dumps({
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 512,
+        "system": SYSTEM_PROMPT,
+        "messages": conversation_history
+    })
+
+    print(f"\n🤖 ぬい: ", end="", flush=True)
+
+    response = bedrock.invoke_model_with_response_stream(
+        modelId=MODEL_ID,
+        body=body
+    )
+
+    buffer      = ""
+    segments    = []
+    first_sent  = False
+    polly_queue = queue.Queue()
+
+    def polly_worker():
+        while True:
+            seg = polly_queue.get()
+            if seg is None:
+                break
+            r = polly.synthesize_speech(
+                Text=seg,
+                OutputFormat="pcm",
+                SampleRate=str(SAMPLE_RATE),
+                VoiceId=VOICE_ID,
+                Engine="neural",
+                LanguageCode="ja-JP",
+            )
+            pcm   = r["AudioStream"].read()
+            audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            audio = np.clip(audio * VOLUME, -1.0, 1.0)
+            play_queue.put((audio, False))
+
+    polly_thread = threading.Thread(target=polly_worker, daemon=True)
+    polly_thread.start()
+
+    for event in response["body"]:
+        chunk = json.loads(event["chunk"]["bytes"])
+        if chunk["type"] == "content_block_delta":
+            token = chunk["delta"]["text"]
+            print(token, end="", flush=True)
+            buffer += token
+
+            should_split = False
+            if not first_sent and len(buffer) >= MIN_CHARS:
+                should_split = True
+            elif first_sent and buffer.endswith(SENTENCE_ENDINGS):
+                should_split = True
+
+            if should_split:
+                seg = buffer.strip()
+                buffer = ""
+                if seg:
+                    segments.append(seg)
+                    first_sent = True
+                    polly_queue.put(seg)
+
+    if buffer.strip():
+        segments.append(buffer.strip())
+        polly_queue.put(buffer.strip())
+
+    polly_queue.put(None)
+    polly_thread.join()
+
+    items = []
+    while not play_queue.empty():
+        items.append(play_queue.get())
+    for i, (audio, _) in enumerate(items):
+        play_queue.put((audio, i == len(items) - 1))
+
+    full_response = "".join(segments)
+    add_history("assistant", full_response)
+
+    print()
+
+# ---- LLM判定：介入すべきか ----
+def judge_and_speak():
+    global last_utterance_time
+
+    with buffer_lock:
+        if not conversation_buffer:
+            return
+        recent = list(conversation_buffer)
+        conversation_buffer.clear()
+
+    if ai_speaking:
+        return
+
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    bedrock = session.client("bedrock-runtime", region_name=REGION)
+
+    recent_text  = "\n".join(recent)
+    history_text = "\n".join([
+        f"{'ぬい' if m['role'] == 'assistant' else '乗員'}: {m['content']}"
+        for m in conversation_history[-10:]
+    ])
+
+    judge_input = f"""【これまでの会話の流れ】
+{history_text}
+
+【直近の発言（判定対象）】
+{recent_text}"""
+
+    print(f"\n🔍 判定中...\n{recent_text}")
+
+    body = json.dumps({
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 256,
+        "system": JUDGE_PROMPT,
+        "messages": [{"role": "user", "content": judge_input}]
+    })
+
+    try:
+        response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
+        result_text = json.loads(response["body"].read())["content"][0]["text"]
+        print(f"📊 判定: {result_text}")
+
+        start  = result_text.find("{")
+        end    = result_text.rfind("}") + 1
+        if start == -1 or end == 0:
+            return
+        result = json.loads(result_text[start:end])
+
+        if result.get("should_respond") and result.get("response"):
+            response_text = result["response"]
+            print(f"\n💡 ぬい自発: {response_text}")
+            add_history("user",      f"[会話を聞いて] {recent_text}")
+            add_history("assistant", response_text)
+            polly = session.client("polly", region_name=REGION)
+            enqueue_speech(response_text, polly, is_last=True)
+        else:
+            print("🔇 介入しない")
+
+    except Exception as e:
+        print(f"判定エラー: {e}")
+
+# ---- 無音監視スレッド ----
+def silence_monitor():
+    global last_utterance_time
+    while True:
+        time.sleep(0.5)
+        if ai_speaking:
+            last_utterance_time = time.time()
+            continue
+        elapsed = time.time() - last_utterance_time
+        with buffer_lock:
+            has_buffer = len(conversation_buffer) > 0
+        if elapsed >= SILENCE_THRESHOLD and has_buffer:
+            last_utterance_time = time.time()
+            threading.Thread(target=judge_and_speak, daemon=True).start()
+
+# ---- 直接呼びかけ判定 ----
+def is_direct_call(text):
+    return any(kw in text for kw in DIRECT_CALL_KEYWORDS)
+
+# ---- メイン ----
+async def main():
+    global last_utterance_time
+
+    # 起動時に履歴リセット確認
+    if os.path.exists(HISTORY_FILE):
+        ans = input("前回の履歴をリセットしますか？ [y/N]: ").strip().lower()
+        if ans == "y":
+            conversation_history.clear()
+            save_history(conversation_history)
+            print("🗑️ 履歴をリセットしました")
+
+    mic_tuning = init_respeaker()
+    print("✅ ReSpeaker初期化完了")
+
+    # キャリブレーション実行
+    echo_canceller.calibrate()
+
+    threading.Thread(target=playback_worker, daemon=True).start()
+    threading.Thread(target=silence_monitor, daemon=True).start()
+
+    access_key, secret_key, token = get_credentials()
+
+    client = TranscribeStreamingClient(
+        region=REGION,
+        credential_resolver=StaticCredentialResolver(
+            access_key_id=access_key,
+            secret_access_key=secret_key,
+            session_token=token,
+        )
+    )
+    stream = await client.start_stream_transcription(
+        language_code="ja-JP",
+        media_sample_rate_hz=SAMPLE_RATE,
+        media_encoding="pcm",
+    )
+
+    loop        = asyncio.get_event_loop()
+    audio_queue = asyncio.Queue()
+
+    def audio_callback(indata, frames, time_info, status):
+        mono = indata[:, 0].copy()
+
+        if ai_speaking:
+            is_cutin, volume = echo_canceller.detect_cutin(mono)
+            if is_cutin:
+                print(f"\n⚡ カットイン音量: {volume:.4f}")
+                loop.call_soon_threadsafe(
+                    asyncio.get_event_loop().call_soon,
+                    do_cutin
+                )
+            cancelled = echo_canceller.cancel(mono)
+            pcm = (cancelled * 32767).astype(np.int16).tobytes()
+        else:
+            pcm = (mono * 32767).astype(np.int16).tobytes()
+
+        loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
+
+    async def send_audio():
+        with sd.InputStream(
+            device=RESPEAKER_INDEX,
+            channels=CHANNELS,
+            samplerate=SAMPLE_RATE,
+            dtype="float32",
+            blocksize=CHUNK_SIZE,
+            callback=audio_callback,
+        ):
+            print("🎤 話しかけてください（Ctrl+C で終了）")
+            print(f"💬 直接呼びかけ：{' / '.join(DIRECT_CALL_KEYWORDS)}")
+            print("✂️ AI発話中に話しかけるとカットインできます")
+            while True:
+                chunk = await audio_queue.get()
+                await stream.input_stream.send_audio_event(audio_chunk=chunk)
+
+    class MyHandler(TranscriptResultStreamHandler):
+        async def handle_transcript_event(self, event: TranscriptEvent):
+            global last_utterance_time
+            for result in event.transcript.results:
+                user_text = result.alternatives[0].transcript.strip()
+                if not user_text:
+                    return
+
+                angle   = mic_tuning.direction
+                speaker = get_speaker_from_angle(angle)
+
+                # AI発話中はpartialでも即カットイン判定
+                if ai_speaking and result.is_partial:
+                    if len(user_text) >= CUTIN_MIN_CHARS:
+                        print(f"\n✂️ partial検出でカットイン: {user_text}")
+                        do_cutin()
+                    return
+
+                if not result.is_partial:
+                    if ai_speaking:
+                        if len(user_text) < CUTIN_MIN_CHARS:
+                            print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
+                            return
+                        print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
+                        do_cutin()
+                        await loop.run_in_executor(
+                            None, call_bedrock_and_speak, user_text, speaker
+                        )
+                        return
+
+                    # 通常の発言処理
+                    print(f"\n👤 [{speaker} {angle}°]: {user_text}")
+                    last_utterance_time = time.time()
+
+                    if is_direct_call(user_text):
+                        print("📣 直接呼びかけを検出")
+                        with buffer_lock:
+                            conversation_buffer.clear()
+                        await loop.run_in_executor(
+                            None, call_bedrock_and_speak, user_text, speaker
+                        )
+                    else:
+                        add_to_buffer(speaker, user_text)
+                        add_history("user", f"[{speaker}] {user_text}")
+
+    await asyncio.gather(
+        send_audio(),
+        MyHandler(stream.output_stream).handle_events(),
+    )
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n終了しました")
