@@ -1,4 +1,4 @@
-# nui_cutin.py
+# nuinui4.py
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -39,7 +39,6 @@ MAX_DELAY_SAMPLES = 8000
 
 # ---- 直接呼びかけキーワード ----
 DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん", "脱い", "縫い", "抜い", "塗い"]
-#DIRECT_CALL_KEYWORDS = ["みこと", "みことちゃん"," 美琴ちゃん"," 美琴"]
 
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
@@ -189,9 +188,10 @@ class EchoCanceller:
 
     def update_ref(self, play_audio):
         with self.lock:
-            n = len(play_audio)
+            audio = play_audio.copy()
+            n     = len(audio)
             self.ref_buffer = np.roll(self.ref_buffer, -n)
-            self.ref_buffer[-min(n, len(self.ref_buffer)):] = play_audio[:min(n, len(self.ref_buffer))]
+            self.ref_buffer[-min(n, len(self.ref_buffer)):] = audio[:min(n, len(self.ref_buffer))]
 
     def cancel(self, mic_audio):
         if not self.calibrated:
@@ -270,6 +270,7 @@ def enqueue_speech(text, polly_client, is_last=False):
     pcm_data = response["AudioStream"].read()
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
     audio    = np.clip(audio * VOLUME, -1.0, 1.0)
+    audio    = np.ascontiguousarray(audio.copy())
     play_queue.put((audio, is_last))
 
 # ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
@@ -316,6 +317,7 @@ def call_bedrock_and_speak(user_text, speaker):
             pcm   = r["AudioStream"].read()
             audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
+            audio = np.ascontiguousarray(audio.copy())
             play_queue.put((audio, False))
 
     polly_thread = threading.Thread(target=polly_worker, daemon=True)
@@ -458,7 +460,6 @@ async def main():
     mic_tuning = init_respeaker()
     print("✅ ReSpeaker初期化完了")
 
-    # キャリブレーション実行
     echo_canceller.calibrate()
 
     threading.Thread(target=playback_worker, daemon=True).start()
@@ -529,7 +530,7 @@ async def main():
                 speaker = get_speaker_from_angle(angle)
 
                 if result.is_partial:
-                    # 話している最中はタイマーをリセット（割り込み防止）
+                    # 話している最中はタイマーをリセット
                     last_utterance_time = time.time()
                     # AI発話中はカットイン判定
                     if ai_speaking:
@@ -563,16 +564,6 @@ async def main():
                 else:
                     add_to_buffer(speaker, user_text)
                     add_history("user", f"[{speaker}] {user_text}")
-
-
-
-
-
-
-
-
-
-
 
     await asyncio.gather(
         send_audio(),
