@@ -431,8 +431,11 @@ def silence_monitor():
         elapsed = time.time() - last_utterance_time
         with buffer_lock:
             has_buffer = len(conversation_buffer) > 0
+        if has_buffer:
+            print(f"⏱️ 無音経過: {elapsed:.1f}秒 / {SILENCE_THRESHOLD}秒", end="\r")
         if elapsed >= SILENCE_THRESHOLD and has_buffer:
             last_utterance_time = time.time()
+            print(f"\n⏱️ {elapsed:.1f}秒の無音を検出 → 判定開始")
             threading.Thread(target=judge_and_speak, daemon=True).start()
 
 # ---- 直接呼びかけ判定 ----
