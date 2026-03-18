@@ -1,4 +1,4 @@
-# nuinui4_v2.py
+# nuinui4_v3.py
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -17,21 +17,22 @@ from amazon_transcribe.handlers import TranscriptResultStreamHandler
 from amazon_transcribe.model import TranscriptEvent
 
 # ---- 設定 ----
-RESPEAKER_INDEX   = 0
-SAMPLE_RATE       = 16000
-CHANNELS          = 6
-CHUNK_SIZE        = 1024
-REGION            = "ap-northeast-1"
-AWS_PROFILE       = "toro"
-MODEL_ID          = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
-VOICE_ID          = "Kazuha"
-SENTENCE_ENDINGS  = ("。", "、", "？", "！", "?", "!", "\n")
-VOLUME            = 3.0
-MIN_CHARS         = 15
-CUTIN_MIN_CHARS   = 10
-SILENCE_THRESHOLD = 2.5
-BUFFER_MAX        = 10
-CUTIN_RESUME_DELAY = 0.4  # カットイン後の待機時間（秒）
+RESPEAKER_INDEX    = 0
+SAMPLE_RATE        = 16000
+CHANNELS           = 6
+CHUNK_SIZE         = 1024
+REGION             = "ap-northeast-1"
+AWS_PROFILE        = "toro"
+MODEL_ID           = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
+VOICE_ID           = "Kazuha"
+SENTENCE_ENDINGS   = ("。", "、", "？", "！", "?", "!", "\n")
+VOLUME             = 3.0
+MIN_CHARS          = 15
+CUTIN_MIN_CHARS    = 10
+SILENCE_THRESHOLD  = 2.5
+BUFFER_MAX         = 10
+CUTIN_RESUME_DELAY = 0.4
+ECHO_MATCH_THRESHOLD = 0.2  # AIエコー照合しきい値
 
 # ---- エコーキャンセル設定 ----
 CUTIN_THRESHOLD   = 0.7
@@ -123,6 +124,33 @@ def add_to_buffer(speaker, text):
         conversation_buffer.append(f"{speaker}: {text}")
         if len(conversation_buffer) > BUFFER_MAX:
             conversation_buffer.pop(0)
+
+# ---- AIエコー照合 ----
+last_ai_response      = ""
+last_ai_response_lock = threading.Lock()
+
+def update_last_ai_response(text):
+    global last_ai_response
+    with last_ai_response_lock:
+        last_ai_response = text
+
+def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
+    """認識テキストがAIの発話テキストの一部かどうか判定"""
+    if not ai_text or not recognized_text:
+        return False
+    chunk_size   = 4
+    match_count  = 0
+    total_chunks = 0
+    for i in range(0, len(recognized_text) - chunk_size + 1, 2):
+        chunk = recognized_text[i:i+chunk_size]
+        total_chunks += 1
+        if chunk in ai_text:
+            match_count += 1
+    if total_chunks == 0:
+        return False
+    match_ratio = match_count / total_chunks
+    print(f"\n  照合率: {match_ratio:.2f} (しきい値: {threshold})")
+    return match_ratio >= threshold
 
 # ---- ReSpeaker初期化 ----
 VENDOR_ID  = 0x2886
@@ -254,7 +282,6 @@ def do_cutin():
         sd.stop()
     except Exception:
         pass
-    # カットイン後に少し待つ（ノイズ除去・音声欠落防止）
     time.sleep(CUTIN_RESUME_DELAY)
     ai_speaking = False
     print("🎤 カットイン後の録音再開")
@@ -363,6 +390,7 @@ def call_bedrock_and_speak(user_text, speaker):
 
     full_response = "".join(segments)
     add_history("assistant", full_response)
+    update_last_ai_response(full_response)  # AIエコー照合用に記録
 
     print()
 
@@ -419,6 +447,7 @@ def judge_and_speak():
             print(f"\n💡 ぬい自発: {response_text}")
             add_history("user",      f"[会話を聞いて] {recent_text}")
             add_history("assistant", response_text)
+            update_last_ai_response(response_text)
             polly = session.client("polly", region_name=REGION)
             enqueue_speech(response_text, polly, is_last=True)
         else:
@@ -453,7 +482,6 @@ def is_direct_call(text):
 async def main():
     global last_utterance_time
 
-    # 起動時に履歴リセット確認
     if os.path.exists(HISTORY_FILE):
         ans = input("前回の履歴をリセットしますか？ [y/N]: ").strip().lower()
         if ans == "y":
@@ -490,18 +518,15 @@ async def main():
 
     def audio_callback(indata, frames, time_info, status):
         mono = indata[:, 0].copy()
-
         if ai_speaking:
             is_cutin, volume = echo_canceller.detect_cutin(mono)
             if is_cutin:
                 print(f"\n⚡ カットイン音量: {volume:.4f}")
-                # スレッドで実行（do_cutinはtime.sleepを含むためブロッキング）
                 threading.Thread(target=do_cutin, daemon=True).start()
             cancelled = echo_canceller.cancel(mono)
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         else:
             pcm = (mono * 32767).astype(np.int16).tobytes()
-
         loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
 
     async def send_audio():
@@ -535,6 +560,11 @@ async def main():
                     last_utterance_time = time.time()
                     if ai_speaking:
                         if len(user_text) >= CUTIN_MIN_CHARS:
+                            with last_ai_response_lock:
+                                ai_text = last_ai_response
+                            if is_ai_echo(user_text, ai_text):
+                                print(f"\n🔕 AIエコー無視(partial): {user_text}")
+                                return
                             print(f"\n✂️ partial検出でカットイン: {user_text}")
                             do_cutin()
                     return
@@ -543,6 +573,11 @@ async def main():
                 if ai_speaking:
                     if len(user_text) < CUTIN_MIN_CHARS:
                         print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
+                        return
+                    with last_ai_response_lock:
+                        ai_text = last_ai_response
+                    if is_ai_echo(user_text, ai_text):
+                        print(f"\n🔕 AIエコー無視: {user_text}")
                         return
                     print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
                     do_cutin()
