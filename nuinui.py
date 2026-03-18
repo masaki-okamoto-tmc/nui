@@ -1,4 +1,4 @@
-# nuinui4.py
+# nuinui4_v2.py
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -31,6 +31,7 @@ MIN_CHARS         = 15
 CUTIN_MIN_CHARS   = 10
 SILENCE_THRESHOLD = 2.5
 BUFFER_MAX        = 10
+CUTIN_RESUME_DELAY = 0.4  # カットイン後の待機時間（秒）
 
 # ---- エコーキャンセル設定 ----
 CUTIN_THRESHOLD   = 0.7
@@ -243,7 +244,6 @@ def do_cutin():
     if not ai_speaking:
         return
     print("\n✂️ カットイン検出！再生を停止します")
-    ai_speaking    = False
     cutin_detected = False
     while not play_queue.empty():
         try:
@@ -254,6 +254,10 @@ def do_cutin():
         sd.stop()
     except Exception:
         pass
+    # カットイン後に少し待つ（ノイズ除去・音声欠落防止）
+    time.sleep(CUTIN_RESUME_DELAY)
+    ai_speaking = False
+    print("🎤 カットイン後の録音再開")
 
 # ---- Pollyで音声合成してキューに積む ----
 def enqueue_speech(text, polly_client, is_last=False):
@@ -491,10 +495,8 @@ async def main():
             is_cutin, volume = echo_canceller.detect_cutin(mono)
             if is_cutin:
                 print(f"\n⚡ カットイン音量: {volume:.4f}")
-                loop.call_soon_threadsafe(
-                    asyncio.get_event_loop().call_soon,
-                    do_cutin
-                )
+                # スレッドで実行（do_cutinはtime.sleepを含むためブロッキング）
+                threading.Thread(target=do_cutin, daemon=True).start()
             cancelled = echo_canceller.cancel(mono)
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         else:
@@ -530,16 +532,14 @@ async def main():
                 speaker = get_speaker_from_angle(angle)
 
                 if result.is_partial:
-                    # 話している最中はタイマーをリセット
                     last_utterance_time = time.time()
-                    # AI発話中はカットイン判定
                     if ai_speaking:
                         if len(user_text) >= CUTIN_MIN_CHARS:
                             print(f"\n✂️ partial検出でカットイン: {user_text}")
                             do_cutin()
                     return
 
-                # 以下は確定テキストのみ
+                # 確定テキスト
                 if ai_speaking:
                     if len(user_text) < CUTIN_MIN_CHARS:
                         print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
