@@ -1,4 +1,4 @@
-# nuinui4_v3.py
+# nuinui4_v5.py
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -10,29 +10,44 @@ import os
 import time
 import usb.core
 import usb.util
+from collections import deque
 from tuning import Tuning
+from resemblyzer import VoiceEncoder, preprocess_wav
 from amazon_transcribe.client import TranscribeStreamingClient
 from amazon_transcribe.auth import StaticCredentialResolver
 from amazon_transcribe.handlers import TranscriptResultStreamHandler
 from amazon_transcribe.model import TranscriptEvent
 
 # ---- 設定 ----
-RESPEAKER_INDEX    = 0
-SAMPLE_RATE        = 16000
-CHANNELS           = 6
-CHUNK_SIZE         = 1024
-REGION             = "ap-northeast-1"
-AWS_PROFILE        = "toro"
-MODEL_ID           = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
-VOICE_ID           = "Kazuha"
-SENTENCE_ENDINGS   = ("。", "、", "？", "！", "?", "!", "\n")
-VOLUME             = 3.0
-MIN_CHARS          = 15
-CUTIN_MIN_CHARS    = 10
-SILENCE_THRESHOLD  = 2.5
-BUFFER_MAX         = 10
-CUTIN_RESUME_DELAY = 0.4
-ECHO_MATCH_THRESHOLD = 0.2  # AIエコー照合しきい値
+RESPEAKER_INDEX      = 0
+SAMPLE_RATE          = 16000
+CHANNELS             = 6
+CHUNK_SIZE           = 1024
+REGION               = "ap-northeast-1"
+AWS_PROFILE          = "toro"
+MODEL_ID             = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
+VOICE_ID             = "Kazuha"
+SENTENCE_ENDINGS     = ("。", "、", "？", "！", "?", "!", "\n")
+VOLUME               = 6.0
+MIN_CHARS            = 15
+CUTIN_MIN_CHARS      = 10
+SILENCE_THRESHOLD    = 2.5
+BUFFER_MAX           = 10
+CUTIN_RESUME_DELAY   = 0.4
+ECHO_MATCH_THRESHOLD = 0.2
+
+# ---- Resemblyzer設定 ----
+RESEMBLE_THRESHOLD   = 0.6847  # AI音声判定しきい値
+RESEMBLE_HALF_SEC    = SAMPLE_RATE // 2  # 0.5秒分のサンプル数
+RESEMBLE_WINDOW_SECS = 3       # 累積バッファ最大秒数
+RESEMBLE_MIN_CHUNKS  = 3       # 最低チャンク数（1.5秒）
+RESEMBLE_REF_TEXTS   = [       # リファレンス作成用テキスト
+    "五島列島へようこそ。美しい海と豊かな自然をお楽しみください。",
+    "今日のおすすめは五島うどんです。もちもちした食感が特徴です。",
+    "教会巡りはいかがですか。世界遺産にも登録されています。",
+    "五島牛は柔らかくて美味しいですよ。ぜひ味わってみてください。",
+    "新上五島町には美しい教会がたくさんあります。",
+]
 
 # ---- エコーキャンセル設定 ----
 CUTIN_THRESHOLD   = 0.7
@@ -114,7 +129,7 @@ def add_history(role, content):
         conversation_history.pop(0)
     save_history(conversation_history)
 
-# ---- 会話バッファ（無音判定用） ----
+# ---- 会話バッファ ----
 conversation_buffer = []
 last_utterance_time = time.time()
 buffer_lock         = threading.Lock()
@@ -135,7 +150,6 @@ def update_last_ai_response(text):
         last_ai_response = text
 
 def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
-    """認識テキストがAIの発話テキストの一部かどうか判定"""
     if not ai_text or not recognized_text:
         return False
     chunk_size   = 4
@@ -148,9 +162,102 @@ def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
             match_count += 1
     if total_chunks == 0:
         return False
-    match_ratio = match_count / total_chunks
-    print(f"\n  照合率: {match_ratio:.2f} (しきい値: {threshold})")
-    return match_ratio >= threshold
+    return (match_count / total_chunks) >= threshold
+
+# ---- Resemblyzer 音声識別 ----
+class ResemblyzerDetector:
+    def __init__(self):
+        self.encoder   = VoiceEncoder()
+        self.ref_emb   = None
+        self.buffer    = deque(maxlen=RESEMBLE_WINDOW_SECS * 2)
+        self.sims      = deque(maxlen=RESEMBLE_WINDOW_SECS * 2)
+        self.lock      = threading.Lock()
+
+    def build_reference(self, polly_client):
+        """AI音声をマイクで録音してリファレンスembeddingを作成"""
+        print("\n🔧 Resemblyzer リファレンス作成中...")
+        ref_embeddings = []
+
+        for i, text in enumerate(RESEMBLE_REF_TEXTS):
+            response = polly_client.synthesize_speech(
+                Text=text, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+                VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
+            )
+            pcm   = response["AudioStream"].read()
+            audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            audio = np.clip(audio * VOLUME, -1.0, 1.0)
+            audio = np.ascontiguousarray(audio.copy())
+
+            recorded = []
+            done     = [False]
+
+            def callback(indata, frames, time_info, status):
+                if not done[0]:
+                    recorded.append(indata[:, 0].copy())
+
+            with sd.InputStream(device=RESPEAKER_INDEX, channels=CHANNELS,
+                                samplerate=SAMPLE_RATE, dtype="float32",
+                                blocksize=CHUNK_SIZE, callback=callback):
+                sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
+                sd.wait()
+                time.sleep(0.2)
+                done[0] = True
+
+            if recorded:
+                mic_audio = np.concatenate(recorded)
+                emb       = self._get_embedding(mic_audio)
+                if emb is not None:
+                    ref_embeddings.append(emb)
+                    print(f"  リファレンス{i+1} ✅")
+            time.sleep(0.3)
+
+        if ref_embeddings:
+            with self.lock:
+                self.ref_emb = np.mean(ref_embeddings, axis=0)
+            print(f"✅ Resemblyzer リファレンス完成（{len(ref_embeddings)}件）")
+        else:
+            print("⚠️ Resemblyzer リファレンス作成失敗 → テキスト照合のみで動作")
+
+    def _get_embedding(self, audio):
+        if len(audio) < SAMPLE_RATE * 0.3:
+            return None
+        try:
+            wav = preprocess_wav(audio, source_sr=SAMPLE_RATE)
+            if len(wav) < SAMPLE_RATE * 0.3:
+                return None
+            return self.encoder.embed_utterance(wav)
+        except Exception:
+            return None
+
+    def _cosine_similarity(self, a, b):
+        return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+    def update(self, audio_chunk):
+        """0.5秒チャンクを受け取りAI音声かどうか判定"""
+        with self.lock:
+            if self.ref_emb is None:
+                return None
+            self.buffer.append(audio_chunk.copy())
+            if len(self.buffer) < RESEMBLE_MIN_CHUNKS:
+                return None
+            cumulative = np.concatenate(list(self.buffer))
+            ref_emb    = self.ref_emb.copy()
+
+        emb = self._get_embedding(cumulative)
+        if emb is None:
+            return None
+
+        sim = self._cosine_similarity(ref_emb, emb)
+        with self.lock:
+            self.sims.append(sim)
+            recent_avg = np.mean(list(self.sims)[-3:])
+
+        return recent_avg > RESEMBLE_THRESHOLD
+
+    def reset(self):
+        with self.lock:
+            self.buffer.clear()
+            self.sims.clear()
 
 # ---- ReSpeaker初期化 ----
 VENDOR_ID  = 0x2886
@@ -185,13 +292,9 @@ class EchoCanceller:
             recorded[rec_idx[0]:end] = mono[:end - rec_idx[0]]
             rec_idx[0] = end
 
-        with sd.InputStream(
-            device=RESPEAKER_INDEX,
-            channels=CHANNELS,
-            samplerate=SAMPLE_RATE,
-            dtype="float32",
-            callback=rec_callback,
-        ):
+        with sd.InputStream(device=RESPEAKER_INDEX, channels=CHANNELS,
+                            samplerate=SAMPLE_RATE, dtype="float32",
+                            callback=rec_callback):
             sd.play(test_tone, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
             sd.wait()
             time.sleep(0.3)
@@ -240,10 +343,16 @@ class EchoCanceller:
         return volume > CUTIN_THRESHOLD, volume
 
 # ---- グローバル状態 ----
-echo_canceller = EchoCanceller()
-play_queue     = queue.Queue()
-ai_speaking    = False
-cutin_detected = False
+echo_canceller       = EchoCanceller()
+resemblyzer_detector = ResemblyzerDetector()
+play_queue           = queue.Queue()
+ai_speaking          = False
+cutin_detected       = False
+
+# ---- Resemblyzer用マイクバッファ ----
+resemble_buffer      = []
+resemble_buffer_lock = threading.Lock()
+resemble_samples_acc = [0]  # 累積サンプル数
 
 # ---- AWS認証 ----
 def get_credentials():
@@ -260,11 +369,13 @@ def playback_worker():
             continue
         audio, is_last = item
         ai_speaking = True
+        resemblyzer_detector.reset()
         echo_canceller.update_ref(audio)
         sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
         sd.wait()
         if is_last and play_queue.empty():
             ai_speaking = False
+            resemblyzer_detector.reset()
 
 # ---- カットイン処理 ----
 def do_cutin():
@@ -284,6 +395,7 @@ def do_cutin():
         pass
     time.sleep(CUTIN_RESUME_DELAY)
     ai_speaking = False
+    resemblyzer_detector.reset()
     print("🎤 カットイン後の録音再開")
 
 # ---- Pollyで音声合成してキューに積む ----
@@ -291,12 +403,8 @@ def enqueue_speech(text, polly_client, is_last=False):
     if not text.strip():
         return
     response = polly_client.synthesize_speech(
-        Text=text,
-        OutputFormat="pcm",
-        SampleRate=str(SAMPLE_RATE),
-        VoiceId=VOICE_ID,
-        Engine="neural",
-        LanguageCode="ja-JP",
+        Text=text, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+        VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
     )
     pcm_data = response["AudioStream"].read()
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -323,8 +431,7 @@ def call_bedrock_and_speak(user_text, speaker):
     print(f"\n🤖 ぬい: ", end="", flush=True)
 
     response = bedrock.invoke_model_with_response_stream(
-        modelId=MODEL_ID,
-        body=body
+        modelId=MODEL_ID, body=body
     )
 
     buffer      = ""
@@ -338,12 +445,8 @@ def call_bedrock_and_speak(user_text, speaker):
             if seg is None:
                 break
             r = polly.synthesize_speech(
-                Text=seg,
-                OutputFormat="pcm",
-                SampleRate=str(SAMPLE_RATE),
-                VoiceId=VOICE_ID,
-                Engine="neural",
-                LanguageCode="ja-JP",
+                Text=seg, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+                VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
             )
             pcm   = r["AudioStream"].read()
             audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -390,7 +493,7 @@ def call_bedrock_and_speak(user_text, speaker):
 
     full_response = "".join(segments)
     add_history("assistant", full_response)
-    update_last_ai_response(full_response)  # AIエコー照合用に記録
+    update_last_ai_response(full_response)
 
     print()
 
@@ -474,6 +577,41 @@ def silence_monitor():
             print(f"\n⏱️ {elapsed:.1f}秒の無音を検出 → 判定開始")
             threading.Thread(target=judge_and_speak, daemon=True).start()
 
+# ---- Resemblyzer監視スレッド ----
+def resemblyzer_monitor(loop, do_cutin_callback):
+    print("🔬 Resemblyzerモニター起動")
+    accumulated = np.array([], dtype=np.float32)
+
+    while True:
+        time.sleep(0.05)
+        if not ai_speaking:
+            accumulated = np.array([], dtype=np.float32)
+            continue
+
+        with resemble_buffer_lock:
+            if not resemble_buffer:
+                continue
+            samples = np.concatenate(resemble_buffer)
+            resemble_buffer.clear()
+
+        # 累積バッファに追加
+        accumulated = np.concatenate([accumulated, samples])
+
+        # 0.5秒分溜まったら判定
+        if len(accumulated) >= RESEMBLE_HALF_SEC:
+            chunk       = accumulated[:RESEMBLE_HALF_SEC]
+            accumulated = accumulated[RESEMBLE_HALF_SEC:]  # 残りを保持
+
+            is_ai = resemblyzer_detector.update(chunk)
+            if is_ai is not None:
+                print(f"  [Resemblyzer] is_ai={is_ai}", end="\r")
+
+            if is_ai is False:
+                print(f"\n🎙️ Resemblyzer: ユーザー音声検出 → カットイン")
+                threading.Thread(target=do_cutin_callback, daemon=True).start()
+
+
+
 # ---- 直接呼びかけ判定 ----
 def is_direct_call(text):
     return any(kw in text for kw in DIRECT_CALL_KEYWORDS)
@@ -494,8 +632,20 @@ async def main():
 
     echo_canceller.calibrate()
 
+    # Resemblyzerリファレンス作成
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    polly   = session.client("polly", region_name=REGION)
+    resemblyzer_detector.build_reference(polly)
+
     threading.Thread(target=playback_worker, daemon=True).start()
     threading.Thread(target=silence_monitor, daemon=True).start()
+
+    loop = asyncio.get_event_loop()
+    threading.Thread(
+        target=resemblyzer_monitor,
+        args=(loop, do_cutin),
+        daemon=True
+    ).start()
 
     access_key, secret_key, token = get_credentials()
 
@@ -513,20 +663,26 @@ async def main():
         media_encoding="pcm",
     )
 
-    loop        = asyncio.get_event_loop()
     audio_queue = asyncio.Queue()
 
     def audio_callback(indata, frames, time_info, status):
         mono = indata[:, 0].copy()
+
         if ai_speaking:
+            # Resemblyzer監視用バッファに追加
+            with resemble_buffer_lock:
+                resemble_buffer.append(mono.copy())
+
+            # エコーキャンセル済み音声をTranscribeへ
             is_cutin, volume = echo_canceller.detect_cutin(mono)
             if is_cutin:
-                print(f"\n⚡ カットイン音量: {volume:.4f}")
+                print(f"\n⚡ 音量カットイン: {volume:.4f}")
                 threading.Thread(target=do_cutin, daemon=True).start()
             cancelled = echo_canceller.cancel(mono)
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         else:
             pcm = (mono * 32767).astype(np.int16).tobytes()
+
         loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
 
     async def send_audio():
