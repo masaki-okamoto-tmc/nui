@@ -37,6 +37,8 @@ CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
 SPEAKER_WARMUP_MS    = 100
 
+
+
 # ---- Resemblyzer設定 ----
 RESEMBLE_THRESHOLD   = 0.68
 RESEMBLE_HALF_SEC    = SAMPLE_RATE // 2
@@ -398,7 +400,7 @@ ai_speaking          = False
 cutin_detected       = False
 resemble_buffer      = []
 resemble_buffer_lock = threading.Lock()
-
+just_cutin           = False  # ← 追加
 # ---- AWS認証 ----
 def get_credentials():
     session = boto3.Session(profile_name=AWS_PROFILE)
@@ -440,6 +442,8 @@ def do_cutin():
         pass
     time.sleep(CUTIN_RESUME_DELAY)
     ai_speaking = False
+    just_cutin  = True  # ← カットイン直後フラグをON
+
     resemblyzer_detector.reset()
     print("🎤 カットイン後の録音再開")
 
@@ -885,7 +889,7 @@ async def main():
 
     class MyHandler(TranscriptResultStreamHandler):
         async def handle_transcript_event(self, event: TranscriptEvent):
-            global last_utterance_time
+            global last_utterance_time  , just_cutin 
             for result in event.transcript.results:
                 user_text = result.alternatives[0].transcript.strip()
                 if not user_text:
@@ -905,8 +909,21 @@ async def main():
                                 return
                             print(f"\n✂️ partial検出でカットイン: {user_text}")
                             do_cutin()
+                            # バッファをクリアして即応答待機状態にする
+                            with buffer_lock:
+                                conversation_buffer.clear()
+                            # last_utterance_timeを過去にずらして
+                            # 確定テキストが来たときに即座に応答できるようにする
+                            last_utterance_time = time.time() - SILENCE_THRESHOLD - 1
                     return
 
+
+
+                
+                
+
+
+                # 確定テキスト
                 if ai_speaking:
                     if len(user_text) < CUTIN_MIN_CHARS:
                         print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
@@ -918,6 +935,16 @@ async def main():
                         return
                     print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
                     do_cutin()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
+
+                # カットイン直後の確定テキスト → 即応答
+                if just_cutin:
+                    #global just_cutin
+                    just_cutin = False
+                    print(f"\n⚡ カットイン後即応答: [{speaker}]: {user_text}")
                     await loop.run_in_executor(
                         None, call_bedrock_and_speak, user_text, speaker
                     )
@@ -936,6 +963,9 @@ async def main():
                 else:
                     add_to_buffer(speaker, user_text)
                     add_history("user", f"[{speaker}] {user_text}")
+
+
+
 
     await asyncio.gather(
         send_audio(),
