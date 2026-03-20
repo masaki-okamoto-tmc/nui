@@ -1,4 +1,4 @@
-# nuinui4_v6.py
+# nuinui5_v1.py
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -35,11 +35,10 @@ SILENCE_THRESHOLD    = 2.5
 BUFFER_MAX           = 10
 CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
-SPEAKER_WARMUP_MS = 100  # スピーカー起動待ち（ms）調整可能
+SPEAKER_WARMUP_MS    = 100
 
-
-# ---- Resemblyzer設定（起動時キャリブレーションで上書き） ----
-RESEMBLE_THRESHOLD   = 0.68   # キャリブレーションで自動設定
+# ---- Resemblyzer設定 ----
+RESEMBLE_THRESHOLD   = 0.68
 RESEMBLE_HALF_SEC    = SAMPLE_RATE // 2
 RESEMBLE_WINDOW_SECS = 3
 RESEMBLE_MIN_CHUNKS  = 3
@@ -51,14 +50,24 @@ RESEMBLE_REF_TEXTS   = [
     "新上五島町には美しい教会がたくさんあります。",
 ]
 
-
 # ---- エコーキャンセル設定 ----
-CUTIN_THRESHOLD   = 0.7   # キャリブレーションで自動設定
+CUTIN_THRESHOLD   = 0.7
 CALIB_DURATION    = 1.0
 MAX_DELAY_SAMPLES = 8000
 
 # ---- 直接呼びかけキーワード ----
 DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん", "脱い", "縫い", "抜い", "塗い"]
+
+# ---- 点呼設定 ----
+GUEST_NAMES = ["岡本さん", "荒木さん", "はかまぎさん", "やなぎはしさん"]
+
+SEAT_RESPONSES = {
+    "運転席":  "運転手さんばいね。安全運転で、よう頼んどくばい。",
+    "助手席":  "助手席ん人ばいね。よろしゅう頼んどくけん。",
+    "後部右":  "右後ろん席ん人ばいね。よろしゅう頼んどくけん。",
+    "後部左":  "左後ろの席ん人ばいね。よろしゅう頼んどくけん。",
+    "不明":    "よろしゅう頼んどくけん。",
+}
 
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
@@ -95,24 +104,6 @@ SPEAKER_ZONES = [
     ("助手席",   93, 180),
     ("後部左",  181, 270),
 ]
-
-
-def add_warmup_noise(audio):
-    """音声の先頭にノイズバーストを追加してスピーカーを起動する"""
-    n_samples = int(SAMPLE_RATE * SPEAKER_WARMUP_MS / 1000)
-    noise     = np.ones(n_samples, dtype=np.float32)
-
-    # 前後10msをフェードイン・フェードアウトして「ブツ」音を防ぐ
-    fade_ms      = 10
-    fade_samples = int(SAMPLE_RATE * fade_ms / 1000)
-    fade_in      = np.linspace(0, 1, fade_samples)
-    fade_out     = np.linspace(1, 0, fade_samples)
-
-    noise[:fade_samples]  = fade_in
-    noise[-fade_samples:] = fade_out
-
-    return np.concatenate([noise, audio])
-
 
 def get_speaker_from_angle(angle):
     for name, low, high in SPEAKER_ZONES:
@@ -185,6 +176,15 @@ def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
         return False
     return (match_count / total_chunks) >= threshold
 
+# ---- スピーカー起動ノイズバースト ----
+def add_warmup_noise(audio):
+    n_samples    = int(SAMPLE_RATE * SPEAKER_WARMUP_MS / 1000)
+    noise        = np.ones(n_samples, dtype=np.float32)
+    fade_samples = int(SAMPLE_RATE * 0.01)
+    noise[:fade_samples]  = np.linspace(0, 1, fade_samples)
+    noise[-fade_samples:] = np.linspace(1, 0, fade_samples)
+    return np.concatenate([noise, audio])
+
 # ---- Resemblyzer 音声識別 ----
 class ResemblyzerDetector:
     def __init__(self):
@@ -210,14 +210,11 @@ class ResemblyzerDetector:
         return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
 
     def _record_while_playing(self, audio):
-        """AI音声を再生しながらマイクで録音"""
         recorded = []
         done     = [False]
-
         def callback(indata, frames, time_info, status):
             if not done[0]:
                 recorded.append(indata[:, 0].copy())
-
         with sd.InputStream(device=RESPEAKER_INDEX, channels=CHANNELS,
                             samplerate=SAMPLE_RATE, dtype="float32",
                             blocksize=CHUNK_SIZE, callback=callback):
@@ -225,15 +222,11 @@ class ResemblyzerDetector:
             sd.wait()
             time.sleep(0.2)
             done[0] = True
-
         return np.concatenate(recorded) if recorded else np.zeros(SAMPLE_RATE)
-
-
 
     def calibrate(self, polly_client):
         global CUTIN_THRESHOLD
         print("\n🔧 Resemblyzer キャリブレーション開始...")
-
         ref_embeddings = []
         ai_sims        = []
         cutin_vols     = []
@@ -249,8 +242,7 @@ class ResemblyzerDetector:
             audio = np.ascontiguousarray(audio.copy())
 
             recorded = self._record_while_playing(audio)
-
-            vol = float(np.abs(recorded).mean())
+            vol      = float(np.abs(recorded).mean())
             cutin_vols.append(vol)
 
             emb = self._get_embedding(recorded)
@@ -272,7 +264,6 @@ class ResemblyzerDetector:
 
         ai_sim_avg     = np.mean(ai_sims)
         auto_threshold = ai_sim_avg * 0.75
-
         with self.lock:
             self.threshold = auto_threshold
 
@@ -281,11 +272,8 @@ class ResemblyzerDetector:
 
         print(f"\n✅ Resemblyzer キャリブレーション完了")
         print(f"   AI音声平均類似度:  {ai_sim_avg:.4f}")
-        print(f"   自動しきい値:      {auto_threshold:.4f}（AI平均 × 0.75）")
-        print(f"   回り込み最大音量:  {cutin_vol_max:.4f}")
-        print(f"   CUTIN_THRESHOLD:   {CUTIN_THRESHOLD:.4f}（最大値 × 1.5）")
-
-
+        print(f"   自動しきい値:      {auto_threshold:.4f}")
+        print(f"   CUTIN_THRESHOLD:   {CUTIN_THRESHOLD:.4f}")
 
     def update(self, audio_chunk):
         with self.lock:
@@ -462,8 +450,27 @@ def enqueue_speech(text, polly_client, is_last=False):
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
     audio    = np.clip(audio * VOLUME, -1.0, 1.0)
     audio    = np.ascontiguousarray(audio.copy())
-    audio = add_warmup_noise(audio)  # ← 追加
+    audio    = add_warmup_noise(audio)
     play_queue.put((audio, is_last))
+
+# ---- Pollyで直接再生（点呼用・同期） ----
+def speak_sync(text, polly_client):
+    """点呼シーケンス用の同期再生。再生完了まで待つ。"""
+    if not text.strip():
+        return
+    response = polly_client.synthesize_speech(
+        Text=text, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+        VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
+    )
+    pcm_data = response["AudioStream"].read()
+    audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+    audio    = np.clip(audio * VOLUME, -1.0, 1.0)
+    audio    = np.ascontiguousarray(audio.copy())
+    audio    = add_warmup_noise(audio)
+    echo_canceller.update_ref(audio)
+    sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
+    sd.wait()
+    update_last_ai_response(text)
 
 # ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
 def call_bedrock_and_speak(user_text, speaker):
@@ -492,7 +499,6 @@ def call_bedrock_and_speak(user_text, speaker):
     first_sent  = False
     polly_queue = queue.Queue()
 
-
     def polly_worker():
         while True:
             seg = polly_queue.get()
@@ -506,7 +512,7 @@ def call_bedrock_and_speak(user_text, speaker):
             audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
-            audio = add_warmup_noise(audio)  # ← 追加
+            audio = add_warmup_noise(audio)
             play_queue.put((audio, False))
 
     polly_thread = threading.Thread(target=polly_worker, daemon=True)
@@ -635,29 +641,23 @@ def silence_monitor():
 # ---- Resemblyzer監視スレッド ----
 def resemblyzer_monitor(do_cutin_callback):
     accumulated = np.array([], dtype=np.float32)
-
     while True:
         time.sleep(0.05)
         if not ai_speaking:
             accumulated = np.array([], dtype=np.float32)
             continue
-
         with resemble_buffer_lock:
             if not resemble_buffer:
                 continue
             samples         = np.concatenate(resemble_buffer)
             resemble_buffer.clear()
-
         accumulated = np.concatenate([accumulated, samples])
-
         if len(accumulated) >= RESEMBLE_HALF_SEC:
             chunk       = accumulated[:RESEMBLE_HALF_SEC]
             accumulated = accumulated[RESEMBLE_HALF_SEC:]
-
             is_ai = resemblyzer_detector.update(chunk)
             if is_ai is not None:
                 print(f"  [Resemblyzer] is_ai={is_ai} ", end="\r")
-
             if is_ai is False:
                 print(f"\n🎙️ Resemblyzer: ユーザー音声検出 → カットイン")
                 threading.Thread(target=do_cutin_callback, daemon=True).start()
@@ -665,6 +665,52 @@ def resemblyzer_monitor(do_cutin_callback):
 # ---- 直接呼びかけ判定 ----
 def is_direct_call(text):
     return any(kw in text for kw in DIRECT_CALL_KEYWORDS)
+
+# ---- 点呼シーケンス ----
+def roll_call(mic_tuning, polly_client):
+    """
+    ゲストを順番に呼び出し、返答の方向に応じて席を特定して挨拶する。
+    Transcribeは使わず、DOA角度のみで判定する。
+    """
+    print("\n📋 点呼シーケンス開始")
+
+    for name in GUEST_NAMES:
+        call_text = f"では{name}"
+        print(f"\n📢 呼び出し: {call_text}")
+        speak_sync(call_text, polly_client)
+
+        # 返答待ち：3秒間DOA角度を収集
+        print(f"  👂 {name}の返答待ち（3秒）...")
+        angles  = []
+        t_start = time.time()
+        while time.time() - t_start < 3.0:
+            angles.append(mic_tuning.direction)
+            time.sleep(0.1)
+
+        # 最頻値の角度から座席を特定
+        if angles:
+            from collections import Counter
+            most_common_angle = Counter(angles).most_common(1)[0][0]
+            seat              = get_speaker_from_angle(most_common_angle)
+        else:
+            seat = "不明"
+
+        response_text = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
+        print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
+        print(f"  💬 応答: {response_text}")
+        speak_sync(response_text, polly_client)
+
+        # 会話履歴に記録
+        add_history("assistant", f"[点呼] {name}: {call_text}")
+        add_history("assistant", response_text)
+
+        time.sleep(0.5)
+
+    # 点呼終了の挨拶
+    closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
+    print(f"\n🎉 点呼終了: {closing}")
+    speak_sync(closing, polly_client)
+    add_history("assistant", closing)
 
 # ---- メイン ----
 async def main():
@@ -680,14 +726,96 @@ async def main():
     mic_tuning = init_respeaker()
     print("✅ ReSpeaker初期化完了")
 
-    # エコーキャンセルキャリブレーション
     echo_canceller.calibrate()
 
-    # Resemblyzerキャリブレーション（環境に合わせたしきい値を自動設定）
     session = boto3.Session(profile_name=AWS_PROFILE)
     polly   = session.client("polly", region_name=REGION)
     resemblyzer_detector.calibrate(polly)
 
+    # ---- ① サービス開始確認 ----
+    print("\n" + "=" * 50)
+    print("キャリブレーション完了。サービスを開始しますか？")
+    while True:
+        ans = input("開始する場合は y を入力してください [y/N]: ").strip().lower()
+        if ans == "y":
+            break
+        elif ans == "n" or ans == "":
+            print("終了します。")
+            return
+
+    # ---- ② 開始挨拶 ----
+    greeting = (
+        "おはようござんす。きょうはよう頼んどくばい。"
+        "わしは新上五島ガイドのぬいち言うもんばい。"
+        "今日いっちにち、どうぞよろしゅう頼んどくけん。"
+        "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
+    )
+    print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
+    speak_sync(greeting, polly)
+
+    # ---- ③ 点呼シーケンス ----
+    # 最初の呼び出し（岡本さん）は挨拶に含まれているため
+    # 岡本さんの返答待ちから開始する
+    print("\n📋 点呼シーケンス開始")
+    from collections import Counter
+
+    # 岡本さんの返答待ち
+    first_name = GUEST_NAMES[0]
+    print(f"  👂 {first_name}の返答待ち（3秒）...")
+    angles  = []
+    t_start = time.time()
+    while time.time() - t_start < 3.0:
+        angles.append(mic_tuning.direction)
+        time.sleep(0.1)
+
+    if angles:
+        most_common_angle = Counter(angles).most_common(1)[0][0]
+        seat              = get_speaker_from_angle(most_common_angle)
+    else:
+        seat = "不明"
+
+    response_text = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
+    print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
+    print(f"  💬 応答: {response_text}")
+    speak_sync(response_text, polly)
+    add_history("assistant", f"[点呼] {first_name}: 返答あり → {seat}")
+    add_history("assistant", response_text)
+    time.sleep(0.5)
+
+    # 残りのゲスト（荒木さん・はかまぎさん・やなぎはしさん）
+    for name in GUEST_NAMES[1:]:
+        call_text = f"では{name}"
+        print(f"\n📢 呼び出し: {call_text}")
+        speak_sync(call_text, polly)
+
+        print(f"  👂 {name}の返答待ち（3秒）...")
+        angles  = []
+        t_start = time.time()
+        while time.time() - t_start < 3.0:
+            angles.append(mic_tuning.direction)
+            time.sleep(0.1)
+
+        if angles:
+            most_common_angle = Counter(angles).most_common(1)[0][0]
+            seat              = get_speaker_from_angle(most_common_angle)
+        else:
+            seat = "不明"
+
+        response_text = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
+        print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
+        print(f"  💬 応答: {response_text}")
+        speak_sync(response_text, polly)
+        add_history("assistant", f"[点呼] {name}: 返答あり → {seat}")
+        add_history("assistant", response_text)
+        time.sleep(0.5)
+
+    # 点呼終了
+    closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
+    print(f"\n🎉 点呼終了: {closing}")
+    speak_sync(closing, polly)
+    add_history("assistant", closing)
+
+    # ---- 通常モード開始 ----
     threading.Thread(target=playback_worker, daemon=True).start()
     threading.Thread(target=silence_monitor, daemon=True).start()
     threading.Thread(
@@ -716,31 +844,16 @@ async def main():
 
     audio_queue = asyncio.Queue()
 
-
     def audio_callback(indata, frames, time_info, status):
         mono = indata[:, 0].copy()
-
         if ai_speaking:
             with resemble_buffer_lock:
                 resemble_buffer.append(mono.copy())
-
-            # 音量カットインはResemblyzerの補完として残すが
-            # しきい値を高めに設定して誤検知を防ぐ
-            #is_cutin, volume = echo_canceller.detect_cutin(mono)
-            #if is_cutin:
-            #    print(f"\n⚡ 音量カットイン: {volume:.4f}")
-            #    threading.Thread(target=do_cutin, daemon=True).start()
-
             cancelled = echo_canceller.cancel(mono)
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         else:
             pcm = (mono * 32767).astype(np.int16).tobytes()
-
         loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
-
-
-
-
 
     async def send_audio():
         with sd.InputStream(
@@ -751,7 +864,7 @@ async def main():
             blocksize=CHUNK_SIZE,
             callback=audio_callback,
         ):
-            print("\n🎤 話しかけてください（Ctrl+C で終了）")
+            print("\n🎤 通常モード開始（Ctrl+C で終了）")
             print(f"💬 直接呼びかけ：{' / '.join(DIRECT_CALL_KEYWORDS)}")
             print("✂️ AI発話中に話しかけるとカットインできます")
             while True:
