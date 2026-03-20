@@ -177,13 +177,18 @@ def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
     return (match_count / total_chunks) >= threshold
 
 # ---- スピーカー起動ノイズバースト ----
+
+
 def add_warmup_noise(audio):
     n_samples    = int(SAMPLE_RATE * SPEAKER_WARMUP_MS / 1000)
     noise        = np.ones(n_samples, dtype=np.float32)
     fade_samples = int(SAMPLE_RATE * 0.01)
     noise[:fade_samples]  = np.linspace(0, 1, fade_samples)
     noise[-fade_samples:] = np.linspace(1, 0, fade_samples)
-    return np.concatenate([noise, audio])
+    result = np.concatenate([noise, audio])
+    return np.ascontiguousarray(result.copy())  # ← 確実にコピーして返す
+
+
 
 # ---- Resemblyzer 音声識別 ----
 class ResemblyzerDetector:
@@ -454,6 +459,8 @@ def enqueue_speech(text, polly_client, is_last=False):
     play_queue.put((audio, is_last))
 
 # ---- Pollyで直接再生（点呼用・同期） ----
+
+
 def speak_sync(text, polly_client):
     """点呼シーケンス用の同期再生。再生完了まで待つ。"""
     if not text.strip():
@@ -465,12 +472,17 @@ def speak_sync(text, polly_client):
     pcm_data = response["AudioStream"].read()
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
     audio    = np.clip(audio * VOLUME, -1.0, 1.0)
-    audio    = np.ascontiguousarray(audio.copy())
+    audio    = np.ascontiguousarray(audio.copy())  # ← コピーを確実に
     audio    = add_warmup_noise(audio)
+    audio    = np.ascontiguousarray(audio.copy())  # ← warmup後も再コピー
     echo_canceller.update_ref(audio)
     sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
     sd.wait()
+    time.sleep(0.1)  # ← sd.wait()後に少し待機してメモリ解放を安定化
     update_last_ai_response(text)
+
+
+
 
 # ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
 def call_bedrock_and_speak(user_text, speaker):
