@@ -1,4 +1,4 @@
-# nuinui5_v1.py
+# nuinui5_v3.py
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -10,7 +10,7 @@ import os
 import time
 import usb.core
 import usb.util
-from collections import deque
+from collections import deque, Counter
 from tuning import Tuning
 from resemblyzer import VoiceEncoder, preprocess_wav
 from amazon_transcribe.client import TranscribeStreamingClient
@@ -36,8 +36,6 @@ BUFFER_MAX           = 10
 CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
 SPEAKER_WARMUP_MS    = 100
-
-
 
 # ---- Resemblyzer設定 ----
 RESEMBLE_THRESHOLD   = 0.68
@@ -179,8 +177,6 @@ def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
     return (match_count / total_chunks) >= threshold
 
 # ---- スピーカー起動ノイズバースト ----
-
-
 def add_warmup_noise(audio):
     n_samples    = int(SAMPLE_RATE * SPEAKER_WARMUP_MS / 1000)
     noise        = np.ones(n_samples, dtype=np.float32)
@@ -188,9 +184,7 @@ def add_warmup_noise(audio):
     noise[:fade_samples]  = np.linspace(0, 1, fade_samples)
     noise[-fade_samples:] = np.linspace(1, 0, fade_samples)
     result = np.concatenate([noise, audio])
-    return np.ascontiguousarray(result.copy())  # ← 確実にコピーして返す
-
-
+    return np.ascontiguousarray(result.copy())
 
 # ---- Resemblyzer 音声識別 ----
 class ResemblyzerDetector:
@@ -398,9 +392,10 @@ resemblyzer_detector = ResemblyzerDetector()
 play_queue           = queue.Queue()
 ai_speaking          = False
 cutin_detected       = False
+just_cutin           = False
 resemble_buffer      = []
 resemble_buffer_lock = threading.Lock()
-just_cutin           = False  # ← 追加
+
 # ---- AWS認証 ----
 def get_credentials():
     session = boto3.Session(profile_name=AWS_PROFILE)
@@ -426,7 +421,7 @@ def playback_worker():
 
 # ---- カットイン処理 ----
 def do_cutin():
-    global ai_speaking, cutin_detected
+    global ai_speaking, cutin_detected, just_cutin
     if not ai_speaking:
         return
     print("\n✂️ カットイン検出！再生を停止します")
@@ -442,8 +437,7 @@ def do_cutin():
         pass
     time.sleep(CUTIN_RESUME_DELAY)
     ai_speaking = False
-    just_cutin  = True  # ← カットイン直後フラグをON
-
+    just_cutin  = True
     resemblyzer_detector.reset()
     print("🎤 カットイン後の録音再開")
 
@@ -463,10 +457,7 @@ def enqueue_speech(text, polly_client, is_last=False):
     play_queue.put((audio, is_last))
 
 # ---- Pollyで直接再生（点呼用・同期） ----
-
-
 def speak_sync(text, polly_client):
-    """点呼シーケンス用の同期再生。再生完了まで待つ。"""
     if not text.strip():
         return
     response = polly_client.synthesize_speech(
@@ -476,17 +467,14 @@ def speak_sync(text, polly_client):
     pcm_data = response["AudioStream"].read()
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
     audio    = np.clip(audio * VOLUME, -1.0, 1.0)
-    audio    = np.ascontiguousarray(audio.copy())  # ← コピーを確実に
+    audio    = np.ascontiguousarray(audio.copy())
     audio    = add_warmup_noise(audio)
-    audio    = np.ascontiguousarray(audio.copy())  # ← warmup後も再コピー
+    audio    = np.ascontiguousarray(audio.copy())
     echo_canceller.update_ref(audio)
     sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
     sd.wait()
-    time.sleep(0.1)  # ← sd.wait()後に少し待機してメモリ解放を安定化
+    time.sleep(0.1)
     update_last_ai_response(text)
-
-
-
 
 # ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
 def call_bedrock_and_speak(user_text, speaker):
@@ -682,52 +670,6 @@ def resemblyzer_monitor(do_cutin_callback):
 def is_direct_call(text):
     return any(kw in text for kw in DIRECT_CALL_KEYWORDS)
 
-# ---- 点呼シーケンス ----
-def roll_call(mic_tuning, polly_client):
-    """
-    ゲストを順番に呼び出し、返答の方向に応じて席を特定して挨拶する。
-    Transcribeは使わず、DOA角度のみで判定する。
-    """
-    print("\n📋 点呼シーケンス開始")
-
-    for name in GUEST_NAMES:
-        call_text = f"では{name}"
-        print(f"\n📢 呼び出し: {call_text}")
-        speak_sync(call_text, polly_client)
-
-        # 返答待ち：3秒間DOA角度を収集
-        print(f"  👂 {name}の返答待ち（3秒）...")
-        angles  = []
-        t_start = time.time()
-        while time.time() - t_start < 3.0:
-            angles.append(mic_tuning.direction)
-            time.sleep(0.1)
-
-        # 最頻値の角度から座席を特定
-        if angles:
-            from collections import Counter
-            most_common_angle = Counter(angles).most_common(1)[0][0]
-            seat              = get_speaker_from_angle(most_common_angle)
-        else:
-            seat = "不明"
-
-        response_text = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
-        print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
-        print(f"  💬 応答: {response_text}")
-        speak_sync(response_text, polly_client)
-
-        # 会話履歴に記録
-        add_history("assistant", f"[点呼] {name}: {call_text}")
-        add_history("assistant", response_text)
-
-        time.sleep(0.5)
-
-    # 点呼終了の挨拶
-    closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
-    print(f"\n🎉 点呼終了: {closing}")
-    speak_sync(closing, polly_client)
-    add_history("assistant", closing)
-
 # ---- メイン ----
 async def main():
     global last_utterance_time
@@ -762,20 +704,17 @@ async def main():
     # ---- ② 開始挨拶 ----
     greeting = (
         "おはようござんす。きょうはよう頼んどくばい。"
-        "わしは新上五島ガイドのぬいち言うもんばい。"
-        "今日いっちにち、どうぞよろしゅう頼んどくけん。"
+        "わしは新上五島ガイドのぬいちゅうもんばい。"
+        "今日いちにち、どうぞよろしゅう頼んどくけん。"
         "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
     )
     print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
     speak_sync(greeting, polly)
 
     # ---- ③ 点呼シーケンス ----
-    # 最初の呼び出し（岡本さん）は挨拶に含まれているため
-    # 岡本さんの返答待ちから開始する
     print("\n📋 点呼シーケンス開始")
-    from collections import Counter
 
-    # 岡本さんの返答待ち
+    # 岡本さんの返答待ち（挨拶に含まれているため呼び出しなし）
     first_name = GUEST_NAMES[0]
     print(f"  👂 {first_name}の返答待ち（3秒）...")
     angles  = []
@@ -784,21 +723,16 @@ async def main():
         angles.append(mic_tuning.direction)
         time.sleep(0.1)
 
-    if angles:
-        most_common_angle = Counter(angles).most_common(1)[0][0]
-        seat              = get_speaker_from_angle(most_common_angle)
-    else:
-        seat = "不明"
-
-    response_text = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
+    most_common_angle = Counter(angles).most_common(1)[0][0] if angles else 0
+    seat              = get_speaker_from_angle(most_common_angle)
+    response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
     print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
-    print(f"  💬 応答: {response_text}")
     speak_sync(response_text, polly)
     add_history("assistant", f"[点呼] {first_name}: 返答あり → {seat}")
     add_history("assistant", response_text)
     time.sleep(0.5)
 
-    # 残りのゲスト（荒木さん・はかまぎさん・やなぎはしさん）
+    # 残りのゲスト
     for name in GUEST_NAMES[1:]:
         call_text = f"では{name}"
         print(f"\n📢 呼び出し: {call_text}")
@@ -811,15 +745,10 @@ async def main():
             angles.append(mic_tuning.direction)
             time.sleep(0.1)
 
-        if angles:
-            most_common_angle = Counter(angles).most_common(1)[0][0]
-            seat              = get_speaker_from_angle(most_common_angle)
-        else:
-            seat = "不明"
-
-        response_text = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
+        most_common_angle = Counter(angles).most_common(1)[0][0] if angles else 0
+        seat              = get_speaker_from_angle(most_common_angle)
+        response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
         print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
-        print(f"  💬 応答: {response_text}")
         speak_sync(response_text, polly)
         add_history("assistant", f"[点呼] {name}: 返答あり → {seat}")
         add_history("assistant", response_text)
@@ -856,6 +785,7 @@ async def main():
         language_code="ja-JP",
         media_sample_rate_hz=SAMPLE_RATE,
         media_encoding="pcm",
+        vocabulary_name="goto-tourism",  # ← 追加
     )
 
     audio_queue = asyncio.Queue()
@@ -889,7 +819,7 @@ async def main():
 
     class MyHandler(TranscriptResultStreamHandler):
         async def handle_transcript_event(self, event: TranscriptEvent):
-            global last_utterance_time  , just_cutin 
+            global last_utterance_time, just_cutin
             for result in event.transcript.results:
                 user_text = result.alternatives[0].transcript.strip()
                 if not user_text:
@@ -909,19 +839,10 @@ async def main():
                                 return
                             print(f"\n✂️ partial検出でカットイン: {user_text}")
                             do_cutin()
-                            # バッファをクリアして即応答待機状態にする
                             with buffer_lock:
                                 conversation_buffer.clear()
-                            # last_utterance_timeを過去にずらして
-                            # 確定テキストが来たときに即座に応答できるようにする
                             last_utterance_time = time.time() - SILENCE_THRESHOLD - 1
                     return
-
-
-
-                
-                
-
 
                 # 確定テキスト
                 if ai_speaking:
@@ -942,7 +863,6 @@ async def main():
 
                 # カットイン直後の確定テキスト → 即応答
                 if just_cutin:
-                    #global just_cutin
                     just_cutin = False
                     print(f"\n⚡ カットイン後即応答: [{speaker}]: {user_text}")
                     await loop.run_in_executor(
@@ -963,9 +883,6 @@ async def main():
                 else:
                     add_to_buffer(speaker, user_text)
                     add_history("user", f"[{speaker}] {user_text}")
-
-
-
 
     await asyncio.gather(
         send_audio(),
