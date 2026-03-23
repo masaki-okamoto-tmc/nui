@@ -36,6 +36,12 @@ BUFFER_MAX           = 10
 CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
 SPEAKER_WARMUP_MS    = 100
+ai_speaking_ended_time = 0.0  # AI発話終了時刻
+AI_RESPONSE_WINDOW     = 1.0  # AI発話終了後の即答ウィンドウ（秒）
+# グローバル変数に追加
+first_partial_time = 0.0  # partialが最初に届いた時刻
+is_first_partial   = True  # 新しい発話の最初のpartialか
+
 
 # ---- Resemblyzer設定 ----
 RESEMBLE_THRESHOLD   = 0.68
@@ -57,9 +63,61 @@ MAX_DELAY_SAMPLES = 8000
 
 # ---- 直接呼びかけキーワード ----
 DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん", "脱い", "縫い", "抜い", "塗い"]
+# ---- 誤認識修正辞書 ----
+REPLACE_DICT = {
+    # 五島
+    "五頭":     "五島",
+    "後頭":     "五島",
+    "後藤":     "五島",
+    "五藤":     "五島",
+    "五東":     "五島",
+    "五刀":     "五島",
+    "ご豆":     "五島",
+    "後島":     "五島",
+    "五峠":     "五島",
+    # 五島牛
+    "五頭牛":   "五島牛",
+    "後頭牛":   "五島牛",
+    "後藤牛":   "五島牛",
+    "五藤牛":   "五島牛",
+    "五東牛":   "五島牛",
+    "五刀牛":   "五島牛",
+    "ご豆牛":   "五島牛",
+    # 五島うどん
+    "五頭うどん":   "五島うどん",
+    "後頭うどん":   "五島うどん",
+    "後藤うどん":   "五島うどん",
+    "後島うどん":   "五島うどん",
+    "五東うどん":   "五島うどん",
+    # 五島列島
+    "後藤列島":     "五島列島",
+    "五頭列島":     "五島列島",
+    "後島列島":     "五島列島",
+    # 新上五島
+    "新上後島":     "新上五島",
+    "新神戸島":     "新上五島",
+    "新上五頭":     "新上五島",
+    "新上後藤":     "新上五島",
+    # 頭ヶ島
+    "頭が島":       "頭ヶ島",
+    "頭ケ島":       "頭ヶ島",
+    # 青砂ヶ浦
+    "青砂が浦":     "青砂ヶ浦",
+    "青砂ケ浦":     "青砂ヶ浦",
+    # ぬい
+    "脱い":     "ぬい",
+    "縫い":     "ぬい",
+    "抜い":     "ぬい",
+    "塗い":     "ぬい",
+}
 
+def fix_recognition(text):
+    """誤認識テキストを修正する"""
+    for wrong, correct in REPLACE_DICT.items():
+        text = text.replace(wrong, correct)
+    return text
 # ---- 点呼設定 ----
-GUEST_NAMES = ["岡本さん", "荒木さん", "はかまぎさん", "やなぎはしさん"]
+GUEST_NAMES = ["岡本さん", "荒木さん", "はかまぎさん", "yanagihashiさん"]
 
 SEAT_RESPONSES = {
     "運転席":  "運転手さんばいね。安全運転で、よう頼んどくばい。",
@@ -404,7 +462,7 @@ def get_credentials():
 
 # ---- 再生スレッド ----
 def playback_worker():
-    global ai_speaking
+    global ai_speaking, ai_speaking_ended_time
     while True:
         item = play_queue.get()
         if item is None:
@@ -417,13 +475,19 @@ def playback_worker():
         sd.wait()
         if is_last and play_queue.empty():
             ai_speaking = False
+            ai_speaking_ended_time = time.time()  # ← 追加
             resemblyzer_detector.reset()
 
 # ---- カットイン処理 ----
+cutin_in_progress = False  # グローバルに追加
+
 def do_cutin():
-    global ai_speaking, cutin_detected, just_cutin
+    global ai_speaking, cutin_detected, just_cutin, cutin_in_progress
     if not ai_speaking:
         return
+    if cutin_in_progress:  # 多重起動防止
+        return
+    cutin_in_progress = True
     print("\n✂️ カットイン検出！再生を停止します")
     cutin_detected = False
     while not play_queue.empty():
@@ -436,10 +500,16 @@ def do_cutin():
     except Exception:
         pass
     time.sleep(CUTIN_RESUME_DELAY)
-    ai_speaking = False
-    just_cutin  = True
+    ai_speaking       = False
+    just_cutin        = True
+    cutin_in_progress = False
     resemblyzer_detector.reset()
     print("🎤 カットイン後の録音再開")
+
+
+
+
+
 
 # ---- Pollyで音声合成してキューに積む ----
 def enqueue_speech(text, polly_client, is_last=False):
@@ -644,27 +714,97 @@ def silence_monitor():
 
 # ---- Resemblyzer監視スレッド ----
 def resemblyzer_monitor(do_cutin_callback):
-    accumulated = np.array([], dtype=np.float32)
+    global just_cutin
+    accumulated    = np.array([], dtype=np.float32)
+    cutin_cooldown = [False]
+
     while True:
         time.sleep(0.05)
+
         if not ai_speaking:
-            accumulated = np.array([], dtype=np.float32)
+            accumulated        = np.array([], dtype=np.float32)
+            cutin_cooldown[0]  = False
+
+            # AI発話終了後にユーザー音声を検出したら即答フラグをセット
+            with resemble_buffer_lock:
+                if not resemble_buffer:
+                    continue
+                samples         = np.concatenate(resemble_buffer)
+                resemble_buffer.clear()
+
+            # ユーザーが話しているか確認（音量ベース）
+            vol              = float(np.abs(samples).mean())
+            elapsed_since_ai = time.time() - ai_speaking_ended_time
+
+            if vol > 0.01 and elapsed_since_ai < AI_RESPONSE_WINDOW and ai_speaking_ended_time > 0:
+                print(f"\n⚡ AI発話終了{elapsed_since_ai:.1f}秒後のユーザー発話検出 → 即答待機")
+                just_cutin = True
             continue
+
         with resemble_buffer_lock:
             if not resemble_buffer:
                 continue
             samples         = np.concatenate(resemble_buffer)
             resemble_buffer.clear()
+
         accumulated = np.concatenate([accumulated, samples])
+
         if len(accumulated) >= RESEMBLE_HALF_SEC:
             chunk       = accumulated[:RESEMBLE_HALF_SEC]
             accumulated = accumulated[RESEMBLE_HALF_SEC:]
+
             is_ai = resemblyzer_detector.update(chunk)
             if is_ai is not None:
                 print(f"  [Resemblyzer] is_ai={is_ai} ", end="\r")
-            if is_ai is False:
+
+            if is_ai is False and not cutin_cooldown[0]:
                 print(f"\n🎙️ Resemblyzer: ユーザー音声検出 → カットイン")
+                cutin_cooldown[0] = True
                 threading.Thread(target=do_cutin_callback, daemon=True).start()
+
+
+
+def ex_resemblyzer_monitor(do_cutin_callback):
+    accumulated    = np.array([], dtype=np.float32)
+    cutin_cooldown = [False]  # カットイン後のクールダウンフラグ
+
+    while True:
+        time.sleep(0.05)
+
+        if not ai_speaking:
+            accumulated = np.array([], dtype=np.float32)
+            # ai_speakingがFalseになったらクールダウンも解除
+            cutin_cooldown[0] = False
+            continue
+
+        with resemble_buffer_lock:
+            if not resemble_buffer:
+                continue
+            samples         = np.concatenate(resemble_buffer)
+            resemble_buffer.clear()
+
+        accumulated = np.concatenate([accumulated, samples])
+
+        if len(accumulated) >= RESEMBLE_HALF_SEC:
+            chunk       = accumulated[:RESEMBLE_HALF_SEC]
+            accumulated = accumulated[RESEMBLE_HALF_SEC:]
+
+            is_ai = resemblyzer_detector.update(chunk)
+            if is_ai is not None:
+                print(f"  [Resemblyzer] is_ai={is_ai} ", end="\r")
+
+            if is_ai is False and not cutin_cooldown[0]:
+                print(f"\n🎙️ Resemblyzer: ユーザー音声検出 → カットイン")
+                cutin_cooldown[0] = True  # クールダウン開始
+                threading.Thread(target=do_cutin_callback, daemon=True).start()
+
+
+
+
+
+
+
+
 
 # ---- 直接呼びかけ判定 ----
 def is_direct_call(text):
@@ -785,7 +925,7 @@ async def main():
         language_code="ja-JP",
         media_sample_rate_hz=SAMPLE_RATE,
         media_encoding="pcm",
-        vocabulary_name="goto-tourism",  # ← 追加
+        vocabulary_name="goto-tourism-table",  # ← 追加
     )
 
     audio_queue = asyncio.Queue()
@@ -819,9 +959,178 @@ async def main():
 
     class MyHandler(TranscriptResultStreamHandler):
         async def handle_transcript_event(self, event: TranscriptEvent):
+            global last_utterance_time, just_cutin, first_partial_time, is_first_partial
+            for result in event.transcript.results:
+                user_text = result.alternatives[0].transcript.strip()
+                user_text = fix_recognition(user_text)
+                if not user_text:
+                    return
+
+                angle   = mic_tuning.direction
+                speaker = get_speaker_from_angle(angle)
+
+                if result.is_partial:
+                    last_utterance_time = time.time()
+
+                    # 新しい発話の最初のpartialが届いた時刻を記録
+                    if is_first_partial:
+                        first_partial_time = time.time()
+                        is_first_partial   = False
+                        # AI発話終了後1秒以内の最初のpartial → 即答フラグをセット
+                        elapsed_since_ai = first_partial_time - ai_speaking_ended_time
+                        print(f"\n🔍 最初のpartial elapsed={elapsed_since_ai:.2f}秒")
+                        if elapsed_since_ai < AI_RESPONSE_WINDOW and ai_speaking_ended_time > 0:
+                            print(f"\n⚡ AI発話終了{elapsed_since_ai:.1f}秒後の発話検出 → 即答待機")
+                            just_cutin = True
+
+                    if ai_speaking:
+                        if len(user_text) >= CUTIN_MIN_CHARS:
+                            with last_ai_response_lock:
+                                ai_text = last_ai_response
+                            if is_ai_echo(user_text, ai_text):
+                                print(f"\n🔕 AIエコー無視(partial): {user_text}")
+                                return
+                            print(f"\n✂️ partial検出でカットイン: {user_text}")
+                            do_cutin()
+                            with buffer_lock:
+                                conversation_buffer.clear()
+                            last_utterance_time = time.time() - SILENCE_THRESHOLD - 1
+                    return
+
+                # 確定テキスト
+                is_first_partial = True  # 次の発話のためにリセット
+
+                if ai_speaking:
+                    if len(user_text) < CUTIN_MIN_CHARS:
+                        print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
+                        return
+                    with last_ai_response_lock:
+                        ai_text = last_ai_response
+                    if is_ai_echo(user_text, ai_text):
+                        print(f"\n🔕 AIエコー無視: {user_text}")
+                        return
+                    print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
+                    do_cutin()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
+
+                # カットイン直後または即答フラグあり → 即応答
+                if just_cutin:
+                    just_cutin = False
+                    print(f"\n⚡ 即応答: [{speaker}]: {user_text}")
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
+
+                print(f"\n👤 [{speaker} {angle}°]: {user_text}")
+                last_utterance_time = time.time()
+
+                if is_direct_call(user_text):
+                    print("📣 直接呼びかけを検出")
+                    with buffer_lock:
+                        conversation_buffer.clear()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                else:
+                    add_to_buffer(speaker, user_text)
+                    add_history("user", f"[{speaker}] {user_text}")
+
+
+
+
+    class ex2MyHandler(TranscriptResultStreamHandler):
+        async def handle_transcript_event(self, event: TranscriptEvent):
             global last_utterance_time, just_cutin
             for result in event.transcript.results:
                 user_text = result.alternatives[0].transcript.strip()
+                user_text = fix_recognition(user_text)
+                if not user_text:
+                    return
+
+                angle   = mic_tuning.direction
+                speaker = get_speaker_from_angle(angle)
+
+                if result.is_partial:
+                    last_utterance_time = time.time()
+                    if ai_speaking:
+                        if len(user_text) >= CUTIN_MIN_CHARS:
+                            with last_ai_response_lock:
+                                ai_text = last_ai_response
+                            if is_ai_echo(user_text, ai_text):
+                                print(f"\n🔕 AIエコー無視(partial): {user_text}")
+                                return
+                            print(f"\n✂️ partial検出でカットイン: {user_text}")
+                            do_cutin()
+                            with buffer_lock:
+                                conversation_buffer.clear()
+                            last_utterance_time = time.time() - SILENCE_THRESHOLD - 1
+                    return
+
+                # 確定テキスト
+                if ai_speaking:
+                    if len(user_text) < CUTIN_MIN_CHARS:
+                        print(f"\n🔕 無視({len(user_text)}文字): {user_text}")
+                        return
+                    with last_ai_response_lock:
+                        ai_text = last_ai_response
+                    if is_ai_echo(user_text, ai_text):
+                        print(f"\n🔕 AIエコー無視: {user_text}")
+                        return
+                    print(f"\n✂️ カットイン: [{speaker}]: {user_text}")
+                    do_cutin()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
+
+                # カットイン直後の確定テキスト → 即応答
+                if just_cutin:
+                    just_cutin = False
+                    print(f"\n⚡ カットイン後即応答: [{speaker}]: {user_text}")
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
+
+                # AI発話終了後1秒以内の発言 → 即応答
+                elapsed_since_ai = time.time() - ai_speaking_ended_time
+                print(f"\n🔍 DEBUG elapsed={elapsed_since_ai:.2f}秒 ended={ai_speaking_ended_time:.2f}")
+                
+                if elapsed_since_ai < AI_RESPONSE_WINDOW and ai_speaking_ended_time > 0:
+                    print(f"\n⚡ AI発話終了{elapsed_since_ai:.1f}秒後の発言 → 即応答: [{speaker}]: {user_text}")
+                    with buffer_lock:
+                        conversation_buffer.clear()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                    return
+
+                print(f"\n👤 [{speaker} {angle}°]: {user_text}")
+                last_utterance_time = time.time()
+
+                if is_direct_call(user_text):
+                    print("📣 直接呼びかけを検出")
+                    with buffer_lock:
+                        conversation_buffer.clear()
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
+                    )
+                else:
+                    add_to_buffer(speaker, user_text)
+                    add_history("user", f"[{speaker}] {user_text}")    
+
+
+
+    class ex_MyHandler(TranscriptResultStreamHandler):
+        async def handle_transcript_event(self, event: TranscriptEvent):
+            global last_utterance_time, just_cutin
+            for result in event.transcript.results:
+                user_text = result.alternatives[0].transcript.strip()
+                user_text = fix_recognition(user_text)  # ← 追加
                 if not user_text:
                     return
 
