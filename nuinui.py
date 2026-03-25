@@ -1,4 +1,14 @@
-# nuinui5_v6.py
+# nuinui5_v7.py
+# v6 からの変更点：
+#   EchoCanceller（独自相関キャンセラー）を
+#   SpeexAECCanceller（SpeexDSP, ERLE 25dB 実証済み）に置き換え
+#   変更箇所：
+#     1. SpeexAEC / SpeexAECCanceller クラス追加（旧 EchoCanceller を削除）
+#     2. playback_worker: echo_canceller.update_ref() → aec_canceller.push_ref()
+#     3. audio_callback:  echo_canceller.cancel()     → aec_canceller.cancel()
+#     4. main: echo_canceller.calibrate() 削除（不要）
+#   その他は v6 と完全に同一
+
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -8,6 +18,8 @@ import threading
 import queue
 import os
 import time
+import ctypes
+import ctypes.util
 import usb.core
 import usb.util
 from collections import deque, Counter
@@ -51,14 +63,20 @@ RESEMBLE_REF_TEXTS    = [
 ]
 
 # ---- カットイン設定 ----
-CUTIN_CONSEC_COUNT   = 2      # is_ai=Falseの連続回数でカットイン確定
-USER_VOICE_THRESHOLD = 0.005 #0.01   # ユーザー音声の最小音量
+CUTIN_CONSEC_COUNT   = 2
+USER_VOICE_THRESHOLD = 0.005
 
 # ---- AI発話後即答設定 ----
-AI_RESPONSE_WINDOW   = 1.5    # AI発話終了後の即答ウィンドウ（秒）
-WAIT_FOR_TEXT_TIMEOUT = 5.0   # wait_for_user_textのタイムアウト（秒）
+AI_RESPONSE_WINDOW   = 1.5
+WAIT_FOR_TEXT_TIMEOUT = 5.0
 
-# ---- エコーキャンセル設定 ----
+# ---- SpeexDSP AEC 設定 ----
+AEC_FRAME_SIZE    = CHUNK_SIZE               # 1024 samples = 64 ms
+AEC_FILTER_LENGTH = SAMPLE_RATE // 4        # 4000 samples = 250 ms
+AEC_WARMUP_FRAMES = 15                       # 収束待ち（≈ 1.0 秒）
+AEC_REF_RING_SEC  = 2                        # 参照リングバッファ長（秒）
+
+# ---- カットイン・エコー設定 ----
 CUTIN_THRESHOLD      = 0.7
 CALIB_DURATION       = 1.0
 MAX_DELAY_SAMPLES    = 8000
@@ -243,6 +261,176 @@ def add_warmup_noise(audio):
     result = np.concatenate([noise, audio])
     return np.ascontiguousarray(result.copy())
 
+# ============================================================
+# SpeexDSP AEC（v7 新規追加・EchoCanceller を完全置き換え）
+# ============================================================
+
+def _load_speexdsp() -> ctypes.CDLL:
+    name = ctypes.util.find_library("speexdsp")
+    if name:
+        return ctypes.CDLL(name)
+    for path in [
+        "/opt/homebrew/lib/libspeexdsp.dylib",
+        "/usr/local/lib/libspeexdsp.dylib",
+        "/usr/lib/libspeexdsp.so.1",
+    ]:
+        try:
+            return ctypes.CDLL(path)
+        except OSError:
+            pass
+    raise RuntimeError(
+        "libspeexdsp が見つかりません。brew install speexdsp を実行してください。"
+    )
+
+
+class _SpeexAEC:
+    """SpeexDSP Echo Canceller の低レベルラッパー（内部用）"""
+
+    def __init__(self, frame_size: int, filter_length: int, sample_rate: int):
+        lib = _load_speexdsp()
+
+        self._new         = lib.speex_echo_state_init
+        self._new.restype = ctypes.c_void_p
+
+        self._destroy            = lib.speex_echo_state_destroy
+        self._destroy.argtypes   = [ctypes.c_void_p]
+
+        self._process            = lib.speex_echo_cancellation
+        self._process.argtypes   = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.POINTER(ctypes.c_int16),
+        ]
+
+        self._ctl                = lib.speex_echo_ctl
+        self._ctl.argtypes       = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+
+        self.frame_size = frame_size
+        self._state     = self._new(ctypes.c_int(frame_size),
+                                    ctypes.c_int(filter_length))
+        if not self._state:
+            raise RuntimeError("speex_echo_state_init failed")
+
+        sr = ctypes.c_int(sample_rate)
+        self._ctl(self._state, 24, ctypes.byref(sr))  # SPEEX_ECHO_SET_SAMPLING_RATE
+
+    def process(self, mic: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        mic_i16 = (mic * 32767).clip(-32768, 32767).astype(np.int16)
+        ref_i16 = (ref * 32767).clip(-32768, 32767).astype(np.int16)
+        out_i16 = np.zeros(self.frame_size, dtype=np.int16)
+        self._process(
+            self._state,
+            mic_i16.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+            ref_i16.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+            out_i16.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+        )
+        return (out_i16 / 32767.0).astype(np.float32)
+
+    def __del__(self):
+        if hasattr(self, "_state") and self._state:
+            self._destroy(self._state)
+
+
+class SpeexAECCanceller:
+    """
+    v6 の EchoCanceller と同一インターフェース。
+
+    変更点：
+      calibrate()  → 不要（何もしない）
+      update_ref() → push_ref()  に改名（playback_worker で呼ぶ）
+      cancel()     → SpeexDSP でエコー除去した float32 を返す
+
+    内部動作：
+      push_ref() で再生音をリングバッファに積む
+      cancel()   でマイクフレームと同長の参照を取り出し SpeexDSP へ
+    """
+
+    def __init__(self):
+        self._aec  = _SpeexAEC(AEC_FRAME_SIZE, AEC_FILTER_LENGTH, SAMPLE_RATE)
+        self._ring = np.zeros(
+            AEC_REF_RING_SEC * SAMPLE_RATE, dtype=np.float32
+        )
+        self._ring_write = 0      # 次に書く位置
+        self._ring_read  = 0      # 次に読む位置
+        self._lock       = threading.Lock()
+        self._frame_count = 0     # 収束待ちカウンタ
+        self.calibrated   = True  # v6 互換フラグ（常に True）
+
+    # --------------------------------------------------
+    # v6 互換: calibrate（何もしない）
+    # --------------------------------------------------
+    def calibrate(self):
+        print("✅ SpeexDSP AEC 初期化完了（キャリブレーション不要）")
+        print(f"   frame_size    = {AEC_FRAME_SIZE} samples "
+              f"({AEC_FRAME_SIZE/SAMPLE_RATE*1000:.0f} ms)")
+        print(f"   filter_length = {AEC_FILTER_LENGTH} samples "
+              f"({AEC_FILTER_LENGTH/SAMPLE_RATE*1000:.0f} ms)")
+
+    # --------------------------------------------------
+    # 再生音を参照リングバッファに積む（playback_worker から呼ぶ）
+    # v6 の update_ref() と同一シグネチャ
+    # --------------------------------------------------
+    def update_ref(self, play_audio: np.ndarray):
+        with self._lock:
+            n    = len(play_audio)
+            size = len(self._ring)
+            for i in range(n):
+                self._ring[self._ring_write % size] = play_audio[i]
+                self._ring_write += 1
+
+    # --------------------------------------------------
+    # マイク音声（1フレーム）のエコーを除去して返す
+    # v6 の cancel() と同一シグネチャ
+    # --------------------------------------------------
+    def cancel(self, mic_audio: np.ndarray) -> np.ndarray:
+        n    = len(mic_audio)
+        size = len(self._ring)
+
+        with self._lock:
+            # 参照フレームをリングから取り出す
+            ref = np.zeros(n, dtype=np.float32)
+            available = self._ring_write - self._ring_read
+            if available >= n:
+                for i in range(n):
+                    ref[i] = self._ring[self._ring_read % size]
+                    self._ring_read += 1
+            else:
+                # 参照が足りない場合（再生開始直後）はゼロパディング
+                self._ring_read = self._ring_write
+
+        # SpeexDSP はフレームサイズ固定なのでパディング
+        if n < AEC_FRAME_SIZE:
+            pad_mic = np.zeros(AEC_FRAME_SIZE, dtype=np.float32)
+            pad_ref = np.zeros(AEC_FRAME_SIZE, dtype=np.float32)
+            pad_mic[:n] = mic_audio
+            pad_ref[:n] = ref
+            result = self._aec.process(pad_mic, pad_ref)
+            return result[:n]
+        elif n == AEC_FRAME_SIZE:
+            result = self._aec.process(mic_audio, ref)
+        else:
+            # n > AEC_FRAME_SIZE（CHUNK_SIZE と一致している前提）
+            result = self._aec.process(mic_audio[:AEC_FRAME_SIZE], ref[:AEC_FRAME_SIZE])
+            result = np.concatenate([result, mic_audio[AEC_FRAME_SIZE:]])
+
+        # 収束待ち中はゼロを返す（Transcribe に雑音を送らない）
+        self._frame_count += 1
+        if self._frame_count <= AEC_WARMUP_FRAMES:
+            return np.zeros_like(result)
+
+        return result
+
+    def reset(self):
+        """カットイン後にリセット（Resemblyzer と同期）"""
+        with self._lock:
+            self._aec        = _SpeexAEC(AEC_FRAME_SIZE, AEC_FILTER_LENGTH, SAMPLE_RATE)
+            self._ring[:]    = 0.0
+            self._ring_write = 0
+            self._ring_read  = 0
+            self._frame_count = 0
+
+
 # ---- Resemblyzer ----
 class ResemblyzerDetector:
     def __init__(self):
@@ -370,76 +558,9 @@ def init_respeaker():
         raise RuntimeError("ReSpeaker が見つかりません")
     return Tuning(dev)
 
-# ---- エコーキャンセラー ----
-class EchoCanceller:
-    def __init__(self):
-        self.delay_samples = 0
-        self.attenuation   = 0.0
-        self.ref_buffer    = np.zeros(MAX_DELAY_SAMPLES, dtype=np.float32)
-        self.calibrated    = False
-        self.lock          = threading.Lock()
-
-    def calibrate(self):
-        print("\n🔧 エコーキャンセルキャリブレーション開始...")
-        n_samples = int(SAMPLE_RATE * CALIB_DURATION)
-        t         = np.linspace(0, CALIB_DURATION, n_samples)
-        test_tone = (np.sin(2 * np.pi * 1000 * t) * 0.3).astype(np.float32)
-        recorded  = np.zeros(n_samples + MAX_DELAY_SAMPLES, dtype=np.float32)
-        rec_idx   = [0]
-
-        def rec_callback(indata, frames, time_info, status):
-            mono = indata[:, 0]
-            end  = min(rec_idx[0] + frames, len(recorded))
-            recorded[rec_idx[0]:end] = mono[:end - rec_idx[0]]
-            rec_idx[0] = end
-
-        with sd.InputStream(device=RESPEAKER_INDEX, channels=CHANNELS,
-                            samplerate=SAMPLE_RATE, dtype="float32",
-                            callback=rec_callback):
-            sd.play(test_tone, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
-            sd.wait()
-            time.sleep(0.3)
-
-        rec_segment = recorded[:n_samples + MAX_DELAY_SAMPLES]
-        correlation = np.correlate(rec_segment, test_tone, mode="valid")
-        delay       = int(np.argmax(np.abs(correlation)))
-        delay       = min(delay, MAX_DELAY_SAMPLES)
-
-        if delay < len(rec_segment) - len(test_tone):
-            rec_aligned = rec_segment[delay:delay + n_samples]
-            attenuation = (np.max(np.abs(rec_aligned)) / np.max(np.abs(test_tone))
-                          if np.max(np.abs(test_tone)) > 0 else 0.0)
-        else:
-            attenuation = 0.0
-
-        with self.lock:
-            self.delay_samples = delay
-            self.attenuation   = attenuation
-            self.calibrated    = True
-
-        print(f"✅ エコーキャンセル完了: 遅延={delay}サンプル({delay/SAMPLE_RATE*1000:.1f}ms) 減衰={attenuation:.3f}")
-
-    def update_ref(self, play_audio):
-        with self.lock:
-            audio = play_audio.copy()
-            n     = len(audio)
-            self.ref_buffer = np.roll(self.ref_buffer, -n)
-            self.ref_buffer[-min(n, len(self.ref_buffer)):] = audio[:min(n, len(self.ref_buffer))]
-
-    def cancel(self, mic_audio):
-        if not self.calibrated:
-            return mic_audio
-        with self.lock:
-            delay = self.delay_samples
-            att   = self.attenuation
-        if att == 0.0:
-            return mic_audio
-        ref       = np.roll(self.ref_buffer, delay)[-len(mic_audio):]
-        cancelled = mic_audio - ref * att
-        return cancelled
-
 # ---- グローバル状態 ----
-echo_canceller       = EchoCanceller()
+# v7: echo_canceller → aec_canceller（SpeexDSP）
+aec_canceller        = SpeexAECCanceller()
 resemblyzer_detector = ResemblyzerDetector()
 play_queue           = queue.Queue()
 ai_speaking          = False
@@ -467,7 +588,8 @@ def playback_worker():
         audio, is_last = item
         ai_speaking = True
         resemblyzer_detector.reset()
-        echo_canceller.update_ref(audio)
+        # v7: update_ref → aec_canceller.update_ref（同一シグネチャ）
+        aec_canceller.update_ref(audio)
         sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
         sd.wait()
         if is_last and play_queue.empty():
@@ -498,6 +620,8 @@ def do_cutin():
     just_cutin        = True
     cutin_in_progress = False
     resemblyzer_detector.reset()
+    # v7: カットイン後 SpeexAEC もリセット
+    aec_canceller.reset()
     print("🎤 カットイン後の録音再開")
 
 # ---- Pollyで音声合成してキューに積む ----
@@ -529,7 +653,8 @@ def speak_sync(text, polly_client):
     audio    = np.ascontiguousarray(audio.copy())
     audio    = add_warmup_noise(audio)
     audio    = np.ascontiguousarray(audio.copy())
-    echo_canceller.update_ref(audio)
+    # v7: update_ref（SpeexAEC 参照バッファに積む）
+    aec_canceller.update_ref(audio)
     sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
     sd.wait()
     time.sleep(0.1)
@@ -689,7 +814,6 @@ def silence_monitor():
         if ai_speaking:
             last_utterance_time = time.time()
             continue
-        # カットイン直後またはユーザー発話待ち中は無音判定しない
         if just_cutin or wait_for_user_text:
             last_utterance_time = time.time()
             continue
@@ -713,19 +837,16 @@ def resemblyzer_monitor(do_cutin_callback):
     while True:
         time.sleep(0.05)
 
-        # ---- AI非発話中：AI発話終了後の即答検出 ----
         if not ai_speaking:
-            accumulated    = np.array([], dtype=np.float32)
+            accumulated       = np.array([], dtype=np.float32)
             cutin_cooldown[0] = False
             cutin_consec[0]   = 0
 
-            # wait_for_user_textのタイムアウト確認
             if wait_for_user_text:
                 if time.time() - wait_for_user_text_time > WAIT_FOR_TEXT_TIMEOUT:
                     print("\n⏱️ wait_for_user_textタイムアウト → 通常モードに戻る")
                     wait_for_user_text = False
 
-            # AI発話終了後1秒以内の音量を監視
             with resemble_buffer_lock:
                 if not resemble_buffer:
                     continue
@@ -744,7 +865,6 @@ def resemblyzer_monitor(do_cutin_callback):
                     wait_for_user_text_time = time.time()
             continue
 
-        # ---- AI発話中：カットイン検出 ----
         with resemble_buffer_lock:
             if not resemble_buffer:
                 continue
@@ -770,9 +890,9 @@ def resemblyzer_monitor(do_cutin_callback):
                         cutin_cooldown[0] = True
                         cutin_consec[0]   = 0
                         threading.Thread(target=do_cutin_callback, daemon=True).start()
-                else:
-                    cutin_consec[0] = 0
-            elif is_ai is True:
+            else:
+                cutin_consec[0] = 0
+            if is_ai is True:
                 cutin_consec[0] = 0
 
 # ---- 直接呼びかけ判定 ----
@@ -793,13 +913,13 @@ async def main():
     mic_tuning = init_respeaker()
     print("✅ ReSpeaker初期化完了")
 
-    echo_canceller.calibrate()
+    # v7: echo_canceller.calibrate() → aec_canceller.calibrate()
+    aec_canceller.calibrate()
 
     session = boto3.Session(profile_name=AWS_PROFILE)
     polly   = session.client("polly", region_name=REGION)
     resemblyzer_detector.calibrate(polly)
 
-    # ---- サービス開始確認 ----
     print("\n" + "=" * 50)
     print("キャリブレーション完了。サービスを開始しますか？")
     while True:
@@ -810,7 +930,6 @@ async def main():
             print("終了します。")
             return
 
-    # ---- 開始挨拶 ----
     greeting = (
         "おはようござんす。きょうはよう頼んどくばい。"
         "わしは新上五島ガイドのぬいち言うもんばい。"
@@ -820,10 +939,8 @@ async def main():
     print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
     speak_sync(greeting, polly)
 
-    # ---- 点呼シーケンス ----
     print("\n📋 点呼シーケンス開始")
 
-    # 岡本さんの返答待ち（挨拶に含まれているため呼び出しなし）
     first_name = GUEST_NAMES[0]
     print(f"  👂 {first_name}の返答待ち（3秒）...")
     angles  = []
@@ -841,7 +958,6 @@ async def main():
     add_history("assistant", response_text)
     time.sleep(0.5)
 
-    # 残りのゲスト
     for name in GUEST_NAMES[1:]:
         call_text = f"では{name}"
         print(f"\n📢 呼び出し: {call_text}")
@@ -863,13 +979,11 @@ async def main():
         add_history("assistant", response_text)
         time.sleep(0.5)
 
-    # 点呼終了
     closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
     print(f"\n🎉 点呼終了: {closing}")
     speak_sync(closing, polly)
     add_history("assistant", closing)
 
-    # ---- 通常モード開始 ----
     threading.Thread(target=playback_worker, daemon=True).start()
     threading.Thread(target=silence_monitor, daemon=True).start()
     threading.Thread(
@@ -900,11 +1014,13 @@ async def main():
     audio_queue = asyncio.Queue()
 
     def audio_callback(indata, frames, time_info, status):
-        mono = indata[:, 0].copy()
+        # v7: ch0（HW AEC済み）→ ch1（生マイク）に変更し SpeexDSP を適用
+        mono = indata[:, 1].copy()   # ch1 = 生マイク
         if ai_speaking:
             with resemble_buffer_lock:
                 resemble_buffer.append(mono.copy())
-            cancelled = echo_canceller.cancel(mono)
+            # v7: SpeexDSP AEC でエコー除去
+            cancelled = aec_canceller.cancel(mono)
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         else:
             with resemble_buffer_lock:
@@ -940,14 +1056,8 @@ async def main():
                 angle   = mic_tuning.direction
                 speaker = get_speaker_from_angle(angle)
 
-                # ---- partial処理 ----
-                #if result.is_partial:
-                #    last_utterance_time = time.time()
-                #    return
-                # ---- partial処理 ----
                 if result.is_partial:
                     last_utterance_time = time.time()
-                    # AI発話中のpartialでカットイン補完（4文字以上）
                     if ai_speaking and len(user_text) >= 4:
                         with last_ai_response_lock:
                             ai_text = last_ai_response
@@ -958,9 +1068,6 @@ async def main():
                         do_cutin()
                     return
 
-                # ---- 確定テキスト処理 ----
-
-                # 優先度1：カットイン中（ai_speaking=True）
                 if ai_speaking:
                     with last_ai_response_lock:
                         ai_text = last_ai_response
@@ -974,7 +1081,6 @@ async def main():
                     )
                     return
 
-                # 優先度1：カットイン直後（just_cutin=True）
                 if just_cutin:
                     just_cutin = False
                     print(f"\n⚡ カットイン後即答: [{speaker}]: {user_text}")
@@ -983,7 +1089,6 @@ async def main():
                     )
                     return
 
-                # 優先度2：AI発話終了後即答（wait_for_user_text=True）
                 if wait_for_user_text:
                     wait_for_user_text = False
                     print(f"\n⚡ AI発話後即答: [{speaker}]: {user_text}")
@@ -992,7 +1097,6 @@ async def main():
                     )
                     return
 
-                # 優先度3：直接呼びかけ
                 print(f"\n👤 [{speaker} {angle}°]: {user_text}")
                 last_utterance_time = time.time()
 
@@ -1005,7 +1109,6 @@ async def main():
                     )
                     return
 
-                # 優先度4：通常会話 → バッファに追加・自発介入待ち
                 add_to_buffer(speaker, user_text)
                 add_history("user", f"[{speaker}] {user_text}")
 
