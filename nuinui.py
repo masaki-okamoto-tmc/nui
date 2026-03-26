@@ -1,16 +1,16 @@
-# nuinui6_v2.py
-# v1 からの変更点：VAD 閾値の算出方法を改善
+# nuinui6_v3.py
+# v2 からの変更点：VAD 閾値を AI 発話中のみ適用
 #
 #   【問題】
-#     v1 は回り込み音量（AEC前・生マイク）の 15% を VAD 閾値に使用。
-#     高音量時は ERLE が低下し、AEC残留エコーが閾値を超えてしまう。
+#     v2 の動的 VAD 閾値は AI 発話中・非発話中に関わらず常に適用される。
+#     高音量時は閾値が高くなるため、AI 非発話中のユーザー音声もブロックされる。
 #
 #   【変更内容】
-#     キャリブレーション時に _record_while_playing() を DuplexStream + AEC に変更し、
-#     AEC 後の残留エコー RMS を直接測定して VAD 閾値を設定する。
-#       VAD_THRESHOLD = max(AEC残留RMS最大値[texts 3-5] × 2.0, 0.001)
-#     AEC 収束前（texts 1-2）は測定から除外。
-#     スピーカー音量は実行前に固定される前提（実行中は変更しない）。
+#     duplex_callback で ai_speaking に応じて閾値を切り替える。
+#       AI 発話中:     VAD_THRESHOLD（動的・高閾値）→ 残留エコーをブロック
+#       AI 非発話中:   VAD_THRESHOLD_IDLE = 0.001（固定・低閾値）→ ユーザー音声を通す
+#
+# （以下は v2 時点のコメント）
 #
 # （以下は v12 時点のコメント）
 # v11 からの変更点：シングル DuplexStream アーキテクチャ
@@ -125,7 +125,8 @@ AEC_FILTER_LENGTH = SAMPLE_RATE // 2        # 8000 samples = 500 ms
 AEC_WARMUP_FRAMES = 15                       # 収束待ち（≈ 1.0 秒）
 AEC_REF_RING_SEC  = 2                        # 参照リングバッファ長（秒）
 VAD_THRESHOLD     = 0.002                    # VADゲート閾値（RMS）: キャリブレーションで動的上書き
-                                             # デフォルト: 残留エコー ~0.001 / ユーザー音声 ~0.003+
+                                             # AI発話中のみ適用。デフォルト: 残留エコー ~0.001 / ユーザー音声 ~0.003+
+VAD_THRESHOLD_IDLE = 0.001                  # AI非発話中の固定低閾値（ユーザー音声を通す）
 
 # ---- カットイン・エコー設定 ----
 CUTIN_THRESHOLD      = 0.7
@@ -1287,9 +1288,10 @@ async def main():
         with resemble_buffer_lock:
             resemble_buffer.append(mono.copy())
         cancelled = aec_canceller.cancel(mono)
-        # VAD ゲート: AEC 後 RMS が閾値以下ならゼロ送信（残留エコー・環境音を Transcribe に渡さない）
+        # VAD ゲート: AI発話中は動的高閾値（残留エコーブロック）、非発話中は固定低閾値（ユーザー音声を通す）
+        active_threshold = VAD_THRESHOLD if ai_speaking else VAD_THRESHOLD_IDLE
         rms_out = float(np.sqrt(np.mean(cancelled ** 2)))
-        if rms_out < VAD_THRESHOLD:
+        if rms_out < active_threshold:
             pcm = np.zeros(len(cancelled), dtype=np.int16).tobytes()
         else:
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
