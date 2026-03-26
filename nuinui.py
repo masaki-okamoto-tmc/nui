@@ -1,10 +1,15 @@
-# nuinui6_v1.py
-# v12 からの変更点：動的 VAD 閾値
+# nuinui6_v2.py
+# v1 からの変更点：VAD 閾値の算出方法を改善
+#
+#   【問題】
+#     v1 は回り込み音量（AEC前・生マイク）の 15% を VAD 閾値に使用。
+#     高音量時は ERLE が低下し、AEC残留エコーが閾値を超えてしまう。
 #
 #   【変更内容】
-#     Resemblyzer キャリブレーション時に回り込み音量の平均を計測し、
-#     VAD_THRESHOLD を動的に設定する。
-#       VAD_THRESHOLD = max(avg_echo_rms * 0.15, 0.001)
+#     キャリブレーション時に _record_while_playing() を DuplexStream + AEC に変更し、
+#     AEC 後の残留エコー RMS を直接測定して VAD 閾値を設定する。
+#       VAD_THRESHOLD = max(AEC残留RMS最大値[texts 3-5] × 2.0, 0.001)
+#     AEC 収束前（texts 1-2）は測定から除外。
 #     スピーカー音量は実行前に固定される前提（実行中は変更しない）。
 #
 # （以下は v12 時点のコメント）
@@ -565,19 +570,46 @@ class ResemblyzerDetector:
         return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
 
     def _record_while_playing(self, audio):
-        recorded = []
+        """v2: DuplexStream + AEC で再生・録音を同期実行。(raw, aec) を返す。"""
+        recorded_raw = []
+        recorded_aec = []
+        play_pos = [0]
         done     = [False]
-        def callback(indata, frames, time_info, status):
-            if not done[0]:
-                recorded.append(indata[:, 0].copy())
-        with sd.InputStream(device=RESPEAKER_INDEX, channels=CHANNELS,
-                            samplerate=SAMPLE_RATE, dtype="float32",
-                            blocksize=CHUNK_SIZE, callback=callback):
-            sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
-            sd.wait()
-            time.sleep(0.2)
-            done[0] = True
-        return np.concatenate(recorded) if recorded else np.zeros(SAMPLE_RATE)
+
+        def callback(indata, outdata, frames, time_info, status):
+            # 再生
+            pos = play_pos[0]
+            end = min(pos + frames, len(audio))
+            n   = end - pos
+            outdata.fill(0)
+            if n > 0:
+                chunk = audio[pos:end]
+                if n < frames:
+                    chunk = np.pad(chunk, (0, frames - n))
+                outdata[:, 0] = chunk
+                if outdata.shape[1] > 1:
+                    outdata[:, 1] = chunk
+                aec_canceller.update_ref(chunk)
+                play_pos[0] = end
+            else:
+                aec_canceller.update_ref(np.zeros(frames, dtype=np.float32))
+                done[0] = True
+            # 録音 + AEC
+            mono      = indata[:, 1].copy()
+            cancelled = aec_canceller.cancel(mono)
+            recorded_raw.append(mono)
+            recorded_aec.append(cancelled)
+
+        with sd.Stream(device=RESPEAKER_INDEX, samplerate=SAMPLE_RATE,
+                       dtype="float32", channels=(CHANNELS, 2),
+                       blocksize=CHUNK_SIZE, callback=callback):
+            while not done[0]:
+                time.sleep(0.02)
+            time.sleep(0.1)
+
+        raw = np.concatenate(recorded_raw) if recorded_raw else np.zeros(SAMPLE_RATE, dtype=np.float32)
+        aec = np.concatenate(recorded_aec) if recorded_aec else np.zeros(SAMPLE_RATE, dtype=np.float32)
+        return raw, aec
 
     def calibrate(self, polly_client):
         global CUTIN_THRESHOLD, VAD_THRESHOLD
@@ -585,6 +617,7 @@ class ResemblyzerDetector:
         ref_embeddings = []
         ai_sims        = []
         cutin_vols     = []
+        aec_residuals  = []   # v2: AEC残留RMS（収束後 texts 3-5 で測定）
 
         for i, text in enumerate(RESEMBLE_REF_TEXTS):
             response = polly_client.synthesize_speech(
@@ -596,14 +629,29 @@ class ResemblyzerDetector:
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
 
-            recorded = self._record_while_playing(audio)
-            vol      = float(np.abs(recorded).mean())
+            recorded, aec_out = self._record_while_playing(audio)  # v2: (raw, aec)
+            vol     = float(np.abs(recorded).mean())
+            aec_rms = float(np.sqrt(np.mean(aec_out ** 2)))
             cutin_vols.append(vol)
+
+            # texts 1-2 は AEC 未収束のため除外、texts 3-5 のみ使用
+            if i >= 2:
+                aec_residuals.append(aec_rms)
+
+            # ERLE 表示
+            raw_rms = float(np.sqrt(np.mean(recorded ** 2)))
+            if raw_rms > 0 and aec_rms > 0:
+                erle = 10 * np.log10(raw_rms ** 2 / aec_rms ** 2)
+                erle_str = f"{erle:.1f}dB"
+            else:
+                erle_str = "N/A"
 
             emb = self._get_embedding(recorded)
             if emb is not None:
                 ref_embeddings.append(emb)
-                print(f"  リファレンス{i+1} ✅ (回り込み音量: {vol:.4f})")
+                print(f"  リファレンス{i+1} ✅  回り込み:{vol:.4f}  AEC残留:{aec_rms:.4f}  ERLE:{erle_str}")
+            else:
+                print(f"  リファレンス{i+1} ⚠️  回り込み:{vol:.4f}  AEC残留:{aec_rms:.4f}  ERLE:{erle_str}")
             time.sleep(0.3)
 
         if not ref_embeddings:
@@ -625,15 +673,22 @@ class ResemblyzerDetector:
         cutin_vol_max   = max(cutin_vols)
         CUTIN_THRESHOLD = cutin_vol_max * 1.5
 
-        # v6: 動的 VAD 閾値 — 回り込み平均音量から算出
-        avg_echo_rms = float(np.mean(cutin_vols))
-        VAD_THRESHOLD = max(avg_echo_rms * 0.15, 0.001)
+        # v2: 動的 VAD 閾値 — AEC残留RMS（収束後）から直接算出
+        if aec_residuals:
+            max_aec_residual = max(aec_residuals)
+            VAD_THRESHOLD    = max(max_aec_residual * 2.0, 0.001)
+        else:
+            # フォールバック: 回り込み平均音量から算出（v1方式）
+            avg_echo_rms  = float(np.mean(cutin_vols))
+            max_aec_residual = None
+            VAD_THRESHOLD = max(avg_echo_rms * 0.15, 0.001)
 
         print(f"\n✅ Resemblyzer キャリブレーション完了")
         print(f"   AI音声平均類似度:  {ai_sim_avg:.4f}")
         print(f"   自動しきい値:      {auto_threshold:.4f}")
         print(f"   CUTIN_THRESHOLD:   {CUTIN_THRESHOLD:.4f}")
-        print(f"   回り込み平均音量:  {avg_echo_rms:.4f}")
+        if max_aec_residual is not None:
+            print(f"   AEC残留最大(3-5): {max_aec_residual:.4f}")
         print(f"   動的VAD閾値:       {VAD_THRESHOLD:.4f}")
 
     def update(self, audio_chunk):
