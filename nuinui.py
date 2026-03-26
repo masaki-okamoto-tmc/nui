@@ -1,5 +1,5 @@
-# nuinui6_v3.py
-# v2 からの変更点：VAD 閾値を AI 発話中のみ適用
+# nuinui6_v4.py
+# v3 からの変更点：VAD ブロックログ追加（診断用）
 #
 #   【問題】
 #     v2 の動的 VAD 閾値は AI 発話中・非発話中に関わらず常に適用される。
@@ -1267,6 +1267,10 @@ async def main():
     _erle_disp_frames  = max(1, int(SAMPLE_RATE * 0.5 / CHUNK_SIZE))  # 0.5秒ごと
     _session_start     = [time.time()]
 
+    # VADブロックログ用カウンタ（AI発話中にブロックされた音声を診断）
+    _vad_block_count   = [0]
+    _vad_block_rms_acc = [0.0]
+
     def duplex_callback(indata, outdata, frames, time_info, status):
         """
         v12: 単一 DuplexStream コールバック。
@@ -1293,6 +1297,10 @@ async def main():
         rms_out = float(np.sqrt(np.mean(cancelled ** 2)))
         if rms_out < active_threshold:
             pcm = np.zeros(len(cancelled), dtype=np.int16).tobytes()
+            # AI発話中にブロックされた音声を蓄積（ノイズフロア以上のみ）
+            if ai_speaking and rms_out > VAD_THRESHOLD_IDLE:
+                _vad_block_rms_acc[0] += rms_out
+                _vad_block_count[0]   += 1
         else:
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
@@ -1313,10 +1321,16 @@ async def main():
                 else:
                     erle = 0.0
                 t = time.time() - _session_start[0]
-                print(f"  [ERLE] {t:5.1f}s  raw:{r:.4f}  aec:{a:.4f}  {erle:5.1f}dB  frames={aec_canceller._frame_count}")
+                print(f"  [ERLE] {t:5.1f}s  raw:{r:.4f}  aec:{a:.4f}  {erle:5.1f}dB  thr:{active_threshold:.4f}  frames={aec_canceller._frame_count}")
                 _erle_frame_count[0]  = 0
                 _erle_rms_raw_acc[0]  = 0.0
                 _erle_rms_aec_acc[0]  = 0.0
+                # VADブロックログ（ブロックされたフレームがあれば表示）
+                if _vad_block_count[0] > 0:
+                    avg_blocked = _vad_block_rms_acc[0] / _vad_block_count[0]
+                    print(f"  [VAD BLOCK] ブロック済みフレーム:{_vad_block_count[0]}  平均rms:{avg_blocked:.4f}  閾値:{active_threshold:.4f}")
+                    _vad_block_count[0]   = 0
+                    _vad_block_rms_acc[0] = 0.0
 
     async def send_audio():
         with sd.Stream(
