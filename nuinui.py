@@ -1,5 +1,5 @@
-# nuinui6_v5.py
-# v4 からの変更点：VAD 閾値算出を max → median に変更
+# nuinui6_v6.py
+# v5 からの変更点：ERLE・VAD BLOCKログを削除（AEC/カットイン開発フェーズ終了）
 #
 #   【問題】
 #     v2 の動的 VAD 閾値は AI 発話中・非発話中に関わらず常に適用される。
@@ -137,7 +137,8 @@ MAX_DELAY_SAMPLES    = 8000
 DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん", "脱い", "縫い", "抜い", "塗い"]
 
 # ---- 点呼設定 ----
-GUEST_NAMES = ["岡本さん", "荒木さん", "はかまぎさん", "yanagihashiさん"]
+#GUEST_NAMES = ["岡本さん", "荒木さん", "はかまぎさん", "yanagihashiさん"]
+GUEST_NAMES = ["岡本さん", "小笠原さん", "山口さん", "じゅんさん"]
 
 SEAT_RESPONSES = {
     "運転席": "運転手さんばいね。安全運転で、よう頼んどくばい。",
@@ -151,6 +152,7 @@ SEAT_RESPONSES = {
 REPLACE_DICT = {
     "脱い":       "ぬい",
     "縫い":       "ぬい",
+    "めいちゃん":       "ぬい",
     "あご出し":   "あご出汁",
     "あご山車":   "あご出汁",
     "五頭":       "五島",
@@ -1180,7 +1182,7 @@ async def main():
 
     greeting = (
         "おはようござんす。きょうはよう頼んどくばい。"
-        "わしは新上五島ガイドのぬいち言うもんばい。"
+        "わしは新上五島ガイドのぬいちゅうもんばい。"
         "今日いっちにち、どうぞよろしゅう頼んどくけん。"
         "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
     )
@@ -1264,17 +1266,6 @@ async def main():
     # セッション開始時刻（send_audio内で設定、MyHandlerから参照）
     _session_start_time = [0.0]
 
-    # ERLE監視用カウンタ（クロージャ変数）
-    _erle_frame_count  = [0]
-    _erle_rms_raw_acc  = [0.0]
-    _erle_rms_aec_acc  = [0.0]
-    _erle_disp_frames  = max(1, int(SAMPLE_RATE * 0.5 / CHUNK_SIZE))  # 0.5秒ごと
-    _session_start     = [time.time()]
-
-    # VADブロックログ用カウンタ（AI発話中にブロックされた音声を診断）
-    _vad_block_count   = [0]
-    _vad_block_rms_acc = [0.0]
-
     def duplex_callback(indata, outdata, frames, time_info, status):
         """
         v12: 単一 DuplexStream コールバック。
@@ -1301,40 +1292,9 @@ async def main():
         rms_out = float(np.sqrt(np.mean(cancelled ** 2)))
         if rms_out < active_threshold:
             pcm = np.zeros(len(cancelled), dtype=np.int16).tobytes()
-            # AI発話中にブロックされた音声を蓄積（ノイズフロア以上のみ）
-            if ai_speaking and rms_out > VAD_THRESHOLD_IDLE:
-                _vad_block_rms_acc[0] += rms_out
-                _vad_block_count[0]   += 1
         else:
             pcm = (cancelled * 32767).astype(np.int16).tobytes()
         loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
-
-        # ---- ERLE ログ（AI発話中のみ） ----
-        if ai_speaking:
-            rms_raw = float(np.sqrt(np.mean(mono      ** 2)))
-            rms_aec = float(np.sqrt(np.mean(cancelled ** 2)))
-            _erle_rms_raw_acc[0] += rms_raw ** 2
-            _erle_rms_aec_acc[0] += rms_aec ** 2
-            _erle_frame_count[0] += 1
-            if _erle_frame_count[0] >= _erle_disp_frames:
-                n   = _erle_frame_count[0]
-                r   = np.sqrt(_erle_rms_raw_acc[0] / n)
-                a   = np.sqrt(_erle_rms_aec_acc[0] / n)
-                if r > 0 and a > 0:
-                    erle = 10 * np.log10(r ** 2 / a ** 2)
-                else:
-                    erle = 0.0
-                t = time.time() - _session_start[0]
-                print(f"  [ERLE] {t:5.1f}s  raw:{r:.4f}  aec:{a:.4f}  {erle:5.1f}dB  thr:{active_threshold:.4f}  frames={aec_canceller._frame_count}")
-                _erle_frame_count[0]  = 0
-                _erle_rms_raw_acc[0]  = 0.0
-                _erle_rms_aec_acc[0]  = 0.0
-                # VADブロックログ（ブロックされたフレームがあれば表示）
-                if _vad_block_count[0] > 0:
-                    avg_blocked = _vad_block_rms_acc[0] / _vad_block_count[0]
-                    print(f"  [VAD BLOCK] ブロック済みフレーム:{_vad_block_count[0]}  平均rms:{avg_blocked:.4f}  閾値:{active_threshold:.4f}")
-                    _vad_block_count[0]   = 0
-                    _vad_block_rms_acc[0] = 0.0
 
     async def send_audio():
         with sd.Stream(
