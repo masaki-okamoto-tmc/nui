@@ -653,10 +653,39 @@ def playback_worker():
         audio, is_last = item
         ai_speaking = True
         resemblyzer_detector.reset()
-        # v7: update_ref → aec_canceller.update_ref（同一シグネチャ）
-        aec_canceller.update_ref(audio)
-        sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
-        sd.wait()
+
+        # v7修正: update_ref（全量一括書き込み）→ DuplexStream で
+        # 再生と同期してフレームごとに push_ref する。
+        # 一括書き込みだと参照が実再生より先に枯渇し AEC が破綻する。
+        play_pos = [0]
+        done     = [False]
+
+        def callback(indata, outdata, frames, time_info, status):
+            outdata.fill(0)
+            pos = play_pos[0]
+            end = min(pos + frames, len(audio))
+            n   = end - pos
+            if n > 0:
+                chunk = audio[pos:end]
+                if n < frames:
+                    chunk = np.pad(chunk, (0, frames - n))
+                outdata[:, 0] = chunk
+                if outdata.shape[1] > 1:
+                    outdata[:, 1] = chunk
+                # 再生と同じタイミングで参照をリングに書く
+                aec_canceller.update_ref(chunk)
+                play_pos[0] = end
+            else:
+                aec_canceller.update_ref(np.zeros(frames, dtype=np.float32))
+                done[0] = True
+
+        with sd.Stream(device=RESPEAKER_INDEX, samplerate=SAMPLE_RATE,
+                       dtype="float32", channels=(CHANNELS, 2),
+                       blocksize=CHUNK_SIZE, callback=callback):
+            while not done[0]:
+                time.sleep(0.02)
+            time.sleep(0.05)  # 最終フレームの再生完了を待つ
+
         if is_last and play_queue.empty():
             ai_speaking            = False
             ai_speaking_ended_time = time.time()
@@ -718,11 +747,36 @@ def speak_sync(text, polly_client):
     audio    = np.ascontiguousarray(audio.copy())
     audio    = add_warmup_noise(audio)
     audio    = np.ascontiguousarray(audio.copy())
-    # v7: update_ref（SpeexAEC 参照バッファに積む）
-    aec_canceller.update_ref(audio)
-    sd.play(audio, samplerate=SAMPLE_RATE, device=RESPEAKER_INDEX)
-    sd.wait()
-    time.sleep(0.1)
+
+    # playback_worker と同じ DuplexStream 方式で再生しながら push_ref
+    play_pos = [0]
+    done     = [False]
+
+    def callback(indata, outdata, frames, time_info, status):
+        outdata.fill(0)
+        pos = play_pos[0]
+        end = min(pos + frames, len(audio))
+        n   = end - pos
+        if n > 0:
+            chunk = audio[pos:end]
+            if n < frames:
+                chunk = np.pad(chunk, (0, frames - n))
+            outdata[:, 0] = chunk
+            if outdata.shape[1] > 1:
+                outdata[:, 1] = chunk
+            aec_canceller.update_ref(chunk)
+            play_pos[0] = end
+        else:
+            aec_canceller.update_ref(np.zeros(frames, dtype=np.float32))
+            done[0] = True
+
+    with sd.Stream(device=RESPEAKER_INDEX, samplerate=SAMPLE_RATE,
+                   dtype="float32", channels=(CHANNELS, 2),
+                   blocksize=CHUNK_SIZE, callback=callback):
+        while not done[0]:
+            time.sleep(0.02)
+        time.sleep(0.1)
+
     update_last_ai_response(text)
 
 # ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
