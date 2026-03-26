@@ -1,5 +1,5 @@
-# nuinui6_v4.py
-# v3 からの変更点：VAD ブロックログ追加（診断用）
+# nuinui6_v5.py
+# v4 からの変更点：VAD 閾値算出を max → median に変更
 #
 #   【問題】
 #     v2 の動的 VAD 閾値は AI 発話中・非発話中に関わらず常に適用される。
@@ -674,23 +674,27 @@ class ResemblyzerDetector:
         cutin_vol_max   = max(cutin_vols)
         CUTIN_THRESHOLD = cutin_vol_max * 1.5
 
-        # v2: 動的 VAD 閾値 — AEC残留RMS（収束後）から直接算出
+        # v5: 動的 VAD 閾値 — AEC残留RMS の中央値（median）から算出
+        # max は外れ値（AEC未収束フレームなど）の影響を受けやすいため median を使用
         if aec_residuals:
-            max_aec_residual = max(aec_residuals)
-            VAD_THRESHOLD    = max(max_aec_residual * 2.0, 0.001)
+            median_aec_residual = float(np.median(aec_residuals))
+            VAD_THRESHOLD       = max(median_aec_residual * 2.0, 0.001)
         else:
             # フォールバック: 回り込み平均音量から算出（v1方式）
-            avg_echo_rms  = float(np.mean(cutin_vols))
-            max_aec_residual = None
-            VAD_THRESHOLD = max(avg_echo_rms * 0.15, 0.001)
+            avg_echo_rms        = float(np.mean(cutin_vols))
+            median_aec_residual = None
+            VAD_THRESHOLD       = max(avg_echo_rms * 0.15, 0.001)
 
         print(f"\n✅ Resemblyzer キャリブレーション完了")
         print(f"   AI音声平均類似度:  {ai_sim_avg:.4f}")
         print(f"   自動しきい値:      {auto_threshold:.4f}")
         print(f"   CUTIN_THRESHOLD:   {CUTIN_THRESHOLD:.4f}")
-        if max_aec_residual is not None:
-            print(f"   AEC残留最大(3-5): {max_aec_residual:.4f}")
+        if median_aec_residual is not None:
+            print(f"   AEC残留中央値(3-5):{median_aec_residual:.4f}")
         print(f"   動的VAD閾値:       {VAD_THRESHOLD:.4f}")
+        if VAD_THRESHOLD > 0.015:
+            print(f"   ⚠️  VAD閾値が高めです（{VAD_THRESHOLD:.4f} > 0.015）"
+                  f" → カットイン検出が難しくなる可能性があります。音量を下げることを検討してください。")
 
     def update(self, audio_chunk):
         with self.lock:
