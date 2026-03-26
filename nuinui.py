@@ -1,4 +1,31 @@
-# nuinui5_v11.py
+# nuinui5_v12.py
+# v11 からの変更点：シングル DuplexStream アーキテクチャ
+#
+#   【根本的な問題】
+#     v11 では playback_worker(DuplexStream) と send_audio(InputStream) が
+#     別々のストリームで動作しているため、update_ref() と cancel() が非同期 →
+#     AEC の参照信号がずれてエコーキャンセルが機能しない。
+#
+#   【修正内容】
+#     1. cancel() の else バグ修正:
+#        `self._ring_read = self._ring_write` を削除。
+#        参照不足時は ref=ゼロのまま ring_read を動かさない（cl04 方式）。
+#
+#     2. _play_pcm バッファ追加:
+#        playback_worker が PCM データを _play_pcm に積み、
+#        DuplexStream コールバックがフレームごとに消費する。
+#
+#     3. playback_worker をシンプル化:
+#        内部 DuplexStream を廃止。_play_pcm に積んでドレイン待ち。
+#
+#     4. send_audio を単一 DuplexStream に変更:
+#        sd.InputStream → sd.Stream（DuplexStream）。
+#        同一コールバック内で再生・update_ref・cancel を実行 → 同期保証。
+#
+#     5. do_cutin() 修正:
+#        sd.stop() を削除。_play_pcm をクリア。
+#
+# （以下は v11 時点のコメント）
 # v10 からの変更点：
 #   カットイン後の AEC リセット方式を変更
 #   変更箇所：
@@ -83,6 +110,8 @@ AEC_FRAME_SIZE    = CHUNK_SIZE               # 1024 samples = 64 ms
 AEC_FILTER_LENGTH = SAMPLE_RATE // 2        # 8000 samples = 500 ms
 AEC_WARMUP_FRAMES = 15                       # 収束待ち（≈ 1.0 秒）
 AEC_REF_RING_SEC  = 2                        # 参照リングバッファ長（秒）
+VAD_THRESHOLD     = 0.002                    # VADゲート閾値（RMS）
+                                             # 残留エコー: ~0.001 / ユーザー音声: ~0.003+
 
 # ---- カットイン・エコー設定 ----
 CUTIN_THRESHOLD      = 0.7
@@ -468,9 +497,7 @@ class SpeexAECCanceller:
                 for i in range(n):
                     ref[i] = self._ring[self._ring_read % size]
                     self._ring_read += 1
-            else:
-                # 参照が足りない場合（再生開始直後）はゼロパディング
-                self._ring_read = self._ring_write
+            # else: 参照不足 → ref=ゼロのまま（ring_read は動かさない）
 
         # SpeexDSP はフレームサイズ固定なのでパディング
         if n < AEC_FRAME_SIZE:
@@ -636,7 +663,38 @@ def init_respeaker():
 aec_canceller        = SpeexAECCanceller()
 resemblyzer_detector = ResemblyzerDetector()
 play_queue           = queue.Queue()
-ai_speaking          = False
+
+# v12: playback_worker → DuplexStream コールバック間でのPCM共有バッファ
+import collections as _collections
+_play_pcm      = _collections.deque()   # deque of np.ndarray（float32）
+_play_pcm_pos  = [0]                    # 先頭チャンクの読み取り位置
+_play_pcm_lock = threading.Lock()
+
+def _playback_enqueue(audio: np.ndarray):
+    """合成済み音声を PCM バッファに積む（playback_worker から呼ぶ）"""
+    with _play_pcm_lock:
+        _play_pcm.append(audio)
+
+def _get_play_frame(frames: int) -> np.ndarray:
+    """PCM バッファから frames サンプル取り出す（DuplexStream コールバックから呼ぶ）"""
+    out = np.zeros(frames, dtype=np.float32)
+    remaining = frames
+    out_pos   = 0
+    with _play_pcm_lock:
+        while remaining > 0 and _play_pcm:
+            chunk = _play_pcm[0]
+            pos   = _play_pcm_pos[0]
+            n     = min(remaining, len(chunk) - pos)
+            out[out_pos:out_pos + n] = chunk[pos:pos + n]
+            out_pos   += n
+            remaining -= n
+            _play_pcm_pos[0] = pos + n
+            if _play_pcm_pos[0] >= len(chunk):
+                _play_pcm.popleft()
+                _play_pcm_pos[0] = 0
+    return out
+ai_speaking            = False
+ai_speaking_start_time = 0.0   # AI発話開始時刻（カットイン抑制に使用）
 ai_speaking_ended_time = 0.0
 just_cutin           = False
 cutin_in_progress    = False
@@ -653,48 +711,33 @@ def get_credentials():
 
 # ---- 再生スレッド ----
 def playback_worker():
-    global ai_speaking, ai_speaking_ended_time
+    """
+    v12: DuplexStream は send_audio() が単一で保持する。
+    playback_worker は PCM バッファに積んでドレイン待ちするだけ。
+    実際の再生・update_ref・AEC は send_audio の DuplexStream コールバックが行う。
+    """
+    global ai_speaking, ai_speaking_start_time, ai_speaking_ended_time
     while True:
         item = play_queue.get()
         if item is None:
             continue
         audio, is_last = item
+        if not ai_speaking:
+            ai_speaking_start_time = time.time()
         ai_speaking = True
         resemblyzer_detector.reset()
 
-        # v7修正: update_ref（全量一括書き込み）→ DuplexStream で
-        # 再生と同期してフレームごとに push_ref する。
-        # 一括書き込みだと参照が実再生より先に枯渇し AEC が破綻する。
-        play_pos = [0]
-        done     = [False]
-
-        def callback(indata, outdata, frames, time_info, status):
-            outdata.fill(0)
-            pos = play_pos[0]
-            end = min(pos + frames, len(audio))
-            n   = end - pos
-            if n > 0:
-                chunk = audio[pos:end]
-                if n < frames:
-                    chunk = np.pad(chunk, (0, frames - n))
-                outdata[:, 0] = chunk
-                if outdata.shape[1] > 1:
-                    outdata[:, 1] = chunk
-                # 再生と同じタイミングで参照をリングに書く
-                aec_canceller.update_ref(chunk)
-                play_pos[0] = end
-            else:
-                aec_canceller.update_ref(np.zeros(frames, dtype=np.float32))
-                done[0] = True
-
-        with sd.Stream(device=RESPEAKER_INDEX, samplerate=SAMPLE_RATE,
-                       dtype="float32", channels=(CHANNELS, 2),
-                       blocksize=CHUNK_SIZE, callback=callback):
-            while not done[0]:
-                time.sleep(0.02)
-            time.sleep(0.05)  # 最終フレームの再生完了を待つ
+        # PCM バッファに積む（DuplexStream コールバックがフレームごとに消費）
+        _playback_enqueue(audio)
 
         if is_last and play_queue.empty():
+            # バッファが空になるまで待つ（= 再生完了）
+            while True:
+                with _play_pcm_lock:
+                    if not _play_pcm:
+                        break
+                time.sleep(0.02)
+            time.sleep(0.05)  # 最終フレームの再生完了待ち
             ai_speaking            = False
             ai_speaking_ended_time = time.time()
             resemblyzer_detector.reset()
@@ -713,10 +756,10 @@ def do_cutin():
             play_queue.get_nowait()
         except queue.Empty:
             break
-    try:
-        sd.stop()
-    except Exception:
-        pass
+    # v12: DuplexStream は常時起動のため sd.stop() は不要。PCM バッファのみクリア。
+    with _play_pcm_lock:
+        _play_pcm.clear()
+        _play_pcm_pos[0] = 0
     time.sleep(CUTIN_RESUME_DELAY)
     ai_speaking       = False
     just_cutin        = True
@@ -1143,33 +1186,79 @@ async def main():
 
     audio_queue = asyncio.Queue()
 
-    def audio_callback(indata, frames, time_info, status):
-        # v7: ch0（HW AEC済み）→ ch1（生マイク）に変更し SpeexDSP を適用
+    # セッション開始時刻（send_audio内で設定、MyHandlerから参照）
+    _session_start_time = [0.0]
+
+    # ERLE監視用カウンタ（クロージャ変数）
+    _erle_frame_count  = [0]
+    _erle_rms_raw_acc  = [0.0]
+    _erle_rms_aec_acc  = [0.0]
+    _erle_disp_frames  = max(1, int(SAMPLE_RATE * 0.5 / CHUNK_SIZE))  # 0.5秒ごと
+    _session_start     = [time.time()]
+
+    def duplex_callback(indata, outdata, frames, time_info, status):
+        """
+        v12: 単一 DuplexStream コールバック。
+        再生（_play_pcm から取得）・update_ref・AEC cancel を同一タイミングで実行。
+        """
+        # ---- 再生 ----
+        play_chunk = _get_play_frame(frames)
+        outdata.fill(0)
+        outdata[:, 0] = play_chunk
+        if outdata.shape[1] > 1:
+            outdata[:, 1] = play_chunk
+        aec_canceller.update_ref(play_chunk)
+
+        # ---- 録音 + AEC ----
+        # v12: 常時 cancel() を適用。
+        # ai_speaking=False のとき update_ref は zeros → AEC はユーザー音声を抑制しない。
+        # ai_speaking=False になった直後の残響テールも除去できる。
         mono = indata[:, 1].copy()   # ch1 = 生マイク
-        if ai_speaking:
-            with resemble_buffer_lock:
-                resemble_buffer.append(mono.copy())
-            # v7: SpeexDSP AEC でエコー除去
-            cancelled = aec_canceller.cancel(mono)
-            pcm = (cancelled * 32767).astype(np.int16).tobytes()
+        with resemble_buffer_lock:
+            resemble_buffer.append(mono.copy())
+        cancelled = aec_canceller.cancel(mono)
+        # VAD ゲート: AEC 後 RMS が閾値以下ならゼロ送信（残留エコー・環境音を Transcribe に渡さない）
+        rms_out = float(np.sqrt(np.mean(cancelled ** 2)))
+        if rms_out < VAD_THRESHOLD:
+            pcm = np.zeros(len(cancelled), dtype=np.int16).tobytes()
         else:
-            with resemble_buffer_lock:
-                resemble_buffer.append(mono.copy())
-            pcm = (mono * 32767).astype(np.int16).tobytes()
+            pcm = (cancelled * 32767).astype(np.int16).tobytes()
         loop.call_soon_threadsafe(audio_queue.put_nowait, pcm)
 
+        # ---- ERLE ログ（AI発話中のみ） ----
+        if ai_speaking:
+            rms_raw = float(np.sqrt(np.mean(mono      ** 2)))
+            rms_aec = float(np.sqrt(np.mean(cancelled ** 2)))
+            _erle_rms_raw_acc[0] += rms_raw ** 2
+            _erle_rms_aec_acc[0] += rms_aec ** 2
+            _erle_frame_count[0] += 1
+            if _erle_frame_count[0] >= _erle_disp_frames:
+                n   = _erle_frame_count[0]
+                r   = np.sqrt(_erle_rms_raw_acc[0] / n)
+                a   = np.sqrt(_erle_rms_aec_acc[0] / n)
+                if r > 0 and a > 0:
+                    erle = 10 * np.log10(r ** 2 / a ** 2)
+                else:
+                    erle = 0.0
+                t = time.time() - _session_start[0]
+                print(f"  [ERLE] {t:5.1f}s  raw:{r:.4f}  aec:{a:.4f}  {erle:5.1f}dB  frames={aec_canceller._frame_count}")
+                _erle_frame_count[0]  = 0
+                _erle_rms_raw_acc[0]  = 0.0
+                _erle_rms_aec_acc[0]  = 0.0
+
     async def send_audio():
-        with sd.InputStream(
+        with sd.Stream(
             device=RESPEAKER_INDEX,
-            channels=CHANNELS,
             samplerate=SAMPLE_RATE,
             dtype="float32",
+            channels=(CHANNELS, 2),
             blocksize=CHUNK_SIZE,
-            callback=audio_callback,
+            callback=duplex_callback,
         ):
             print("\n🎤 通常モード開始（Ctrl+C で終了）")
             print(f"💬 直接呼びかけ：{' / '.join(DIRECT_CALL_KEYWORDS)}")
             print("✂️ AI発話中に話しかけるとカットインできます")
+            _session_start_time[0] = time.time()
             while True:
                 chunk = await audio_queue.get()
                 await stream.input_stream.send_audio_event(audio_chunk=chunk)
@@ -1186,9 +1275,23 @@ async def main():
                 angle   = mic_tuning.direction
                 speaker = get_speaker_from_angle(angle)
 
+                # セッション開始直後2秒は残響・環境音による誤認識を無視
+                if (time.time() - _session_start_time[0]) < 2.0:
+                    print(f"\n🔕 セッション開始直後・無視: {user_text}")
+                    return
+
+                # AEC収束クールダウン: AI発話開始から3.5秒以内はカットイン抑制
+                _cutin_cooldown = (
+                    ai_speaking
+                    and (time.time() - ai_speaking_start_time) < 3.5
+                )
+
                 if result.is_partial:
                     last_utterance_time = time.time()
                     if ai_speaking and len(user_text) >= 4:
+                        if _cutin_cooldown:
+                            print(f"\n🔕 AEC収束中・カットイン抑制(partial): {user_text}")
+                            return
                         with last_ai_response_lock:
                             ai_text = last_ai_response
                         if is_ai_echo(user_text, ai_text):
@@ -1199,6 +1302,13 @@ async def main():
                     return
 
                 if ai_speaking:
+                    if _cutin_cooldown:
+                        print(f"\n🔕 AEC収束中・カットイン抑制: {user_text}")
+                        return
+                    # 確定カットインも4文字以上を要求（短い誤認識を排除）
+                    if len(user_text) < 4:
+                        print(f"\n🔕 AIエコー無視(短文): {user_text}")
+                        return
                     with last_ai_response_lock:
                         ai_text = last_ai_response
                     if is_ai_echo(user_text, ai_text):
