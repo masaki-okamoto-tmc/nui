@@ -1,4 +1,12 @@
-# nuinui5_v7.py
+# nuinui5_v11.py
+# v10 からの変更点：
+#   カットイン後の AEC リセット方式を変更
+#   変更箇所：
+#     SpeexAECCanceller.reset(): フィルタ係数（_aec）を破棄しないソフトリセットに変更
+#     → リングバッファのみクリアし、収束済みフィルタを保持する
+#     → カットインのたびに再収束（約10秒）が必要だった問題を解消
+#
+# （以下は v7 時点のコメント）
 # v6 からの変更点：
 #   EchoCanceller（独自相関キャンセラー）を
 #   SpeexAECCanceller（SpeexDSP, ERLE 25dB 実証済み）に置き換え
@@ -72,7 +80,7 @@ WAIT_FOR_TEXT_TIMEOUT = 5.0
 
 # ---- SpeexDSP AEC 設定 ----
 AEC_FRAME_SIZE    = CHUNK_SIZE               # 1024 samples = 64 ms
-AEC_FILTER_LENGTH = SAMPLE_RATE // 4        # 4000 samples = 250 ms
+AEC_FILTER_LENGTH = SAMPLE_RATE // 2        # 8000 samples = 500 ms
 AEC_WARMUP_FRAMES = 15                       # 収束待ち（≈ 1.0 秒）
 AEC_REF_RING_SEC  = 2                        # 参照リングバッファ長（秒）
 
@@ -487,13 +495,13 @@ class SpeexAECCanceller:
         return result
 
     def reset(self):
-        """カットイン後にリセット（Resemblyzer と同期）"""
+        """ソフトリセット：リングバッファのみクリア。フィルタ係数は保持する。
+        カットイン後に呼ぶ。収束済みのフィルタを破棄しないことで再収束待ちを防ぐ。"""
         with self._lock:
-            self._aec        = _SpeexAEC(AEC_FRAME_SIZE, AEC_FILTER_LENGTH, SAMPLE_RATE)
             self._ring[:]    = 0.0
             self._ring_write = 0
             self._ring_read  = 0
-            self._frame_count = 0
+            # _aec（フィルタ係数）はそのまま保持
 
 
 # ---- Resemblyzer ----
@@ -769,6 +777,9 @@ def speak_sync(text, polly_client):
         else:
             aec_canceller.update_ref(np.zeros(frames, dtype=np.float32))
             done[0] = True
+        # AEC事前学習：再生と同時にマイク音声も処理してフィルタを収束させる
+        # 出力は捨てる（通常モード開始前の学習が目的）
+        aec_canceller.cancel(indata[:, 1].copy())
 
     with sd.Stream(device=RESPEAKER_INDEX, samplerate=SAMPLE_RATE,
                    dtype="float32", channels=(CHANNELS, 2),
