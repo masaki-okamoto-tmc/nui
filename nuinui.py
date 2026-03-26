@@ -1,4 +1,13 @@
-# nuinui5_v12.py
+# nuinui6_v1.py
+# v12 からの変更点：動的 VAD 閾値
+#
+#   【変更内容】
+#     Resemblyzer キャリブレーション時に回り込み音量の平均を計測し、
+#     VAD_THRESHOLD を動的に設定する。
+#       VAD_THRESHOLD = max(avg_echo_rms * 0.15, 0.001)
+#     スピーカー音量は実行前に固定される前提（実行中は変更しない）。
+#
+# （以下は v12 時点のコメント）
 # v11 からの変更点：シングル DuplexStream アーキテクチャ
 #
 #   【根本的な問題】
@@ -110,8 +119,8 @@ AEC_FRAME_SIZE    = CHUNK_SIZE               # 1024 samples = 64 ms
 AEC_FILTER_LENGTH = SAMPLE_RATE // 2        # 8000 samples = 500 ms
 AEC_WARMUP_FRAMES = 15                       # 収束待ち（≈ 1.0 秒）
 AEC_REF_RING_SEC  = 2                        # 参照リングバッファ長（秒）
-VAD_THRESHOLD     = 0.002                    # VADゲート閾値（RMS）
-                                             # 残留エコー: ~0.001 / ユーザー音声: ~0.003+
+VAD_THRESHOLD     = 0.002                    # VADゲート閾値（RMS）: キャリブレーションで動的上書き
+                                             # デフォルト: 残留エコー ~0.001 / ユーザー音声 ~0.003+
 
 # ---- カットイン・エコー設定 ----
 CUTIN_THRESHOLD      = 0.7
@@ -571,7 +580,7 @@ class ResemblyzerDetector:
         return np.concatenate(recorded) if recorded else np.zeros(SAMPLE_RATE)
 
     def calibrate(self, polly_client):
-        global CUTIN_THRESHOLD
+        global CUTIN_THRESHOLD, VAD_THRESHOLD
         print("\n🔧 Resemblyzer キャリブレーション開始...")
         ref_embeddings = []
         ai_sims        = []
@@ -616,10 +625,16 @@ class ResemblyzerDetector:
         cutin_vol_max   = max(cutin_vols)
         CUTIN_THRESHOLD = cutin_vol_max * 1.5
 
+        # v6: 動的 VAD 閾値 — 回り込み平均音量から算出
+        avg_echo_rms = float(np.mean(cutin_vols))
+        VAD_THRESHOLD = max(avg_echo_rms * 0.15, 0.001)
+
         print(f"\n✅ Resemblyzer キャリブレーション完了")
         print(f"   AI音声平均類似度:  {ai_sim_avg:.4f}")
         print(f"   自動しきい値:      {auto_threshold:.4f}")
         print(f"   CUTIN_THRESHOLD:   {CUTIN_THRESHOLD:.4f}")
+        print(f"   回り込み平均音量:  {avg_echo_rms:.4f}")
+        print(f"   動的VAD閾値:       {VAD_THRESHOLD:.4f}")
 
     def update(self, audio_chunk):
         with self.lock:
