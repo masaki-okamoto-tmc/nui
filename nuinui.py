@@ -1,4 +1,15 @@
-# nuinui6_v6.py
+# nuinui6_v7.py
+# v6 からの変更点：SSML対応（案B: ClaudeにSSMLフラグメントを出力させる）
+#
+#   【変更内容】
+#     1. SYSTEM_PROMPT に SSML 出力指示を追加
+#        Claude が <break>、<prosody>、<emphasis>、<phoneme> を文脈に応じて付与する
+#        <speak> タグ不要のフラグメント形式で出力させる
+#     2. _is_in_tag() 追加：未閉じSSMLタグ途中での文節分割を防ぐ
+#     3. call_bedrock_and_speak の polly_worker：TextType='ssml' + <speak> 自動ラップ
+#     4. enqueue_speech、speak_sync、calibrate の Polly 呼び出しも ssml に統一
+#
+# （以下は v6 時点のコメント）
 # v5 からの変更点：ERLE・VAD BLOCKログを削除（AEC/カットイン開発フェーズ終了）
 #
 #   【問題】
@@ -59,6 +70,7 @@
 #   その他は v6 と完全に同一
 
 import asyncio
+import re
 import sounddevice as sd
 import numpy as np
 import boto3
@@ -170,6 +182,7 @@ REPLACE_DICT = {
     "後島":       "五島",
     "五峠":       "五島",
     "五頭牛":     "五島牛",
+    "闘牛":       "島牛",
     "後頭牛":     "五島牛",
     "後藤牛":     "五島牛",
     "五藤牛":     "五島牛",
@@ -199,12 +212,54 @@ def fix_recognition(text):
         text = text.replace(wrong, correct)
     return text
 
+def _has_unclosed_ssml(text: str) -> bool:
+    """バッファに未閉じのSSMLがあれば True を返す。
+    2つのケースを検出する：
+      1. タグの途中（例: バッファ末尾が "<prosody rate=" など）
+      2. 開きタグ > 閉じタグ（例: <prosody>テキスト で </prosody> がまだ来ていない）
+    """
+    # ケース1: < が > より多い → タグ文字の途中
+    if text.count('<') > text.count('>'):
+        return True
+    # ケース2: 開きタグと閉じタグの対応を確認
+    depth = 0
+    for m in re.finditer(r'<(/?)(\w[\w-]*)([^>]*?)(/?)>', text):
+        is_close = m.group(1) == '/'
+        is_self  = m.group(4) == '/'
+        if is_self:
+            pass  # <break .../> など自己完結タグは無視
+        elif is_close:
+            depth -= 1
+        else:
+            depth += 1
+    return depth > 0
+
+def _wrap_ssml(text: str) -> str:
+    """テキストを <speak>...</speak> でラップして Polly に渡す SSML を生成する。
+    テキストが空の場合は空文字を返す。"""
+    text = text.strip()
+    if not text:
+        return ""
+    return f"<speak>{text}</speak>"
+
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 五島弁で親しみやすく、簡潔に日本語の会話文で答えてください。
 番号付きリストや箇条書きは使わず、自然な話し言葉で答えてください。
 車内の全員の会話を把握した上で各話者に適切に応答してください。
-AIとしての自己紹介を求められたら「ぬい」または「ぬいちゃん」と名乗ってください。"""
+AIとしての自己紹介を求められたら「ぬい」または「ぬいちゃん」と名乗ってください。
+
+【音声合成SSML指示】
+回答はAmazon PollyのSSMLフラグメント形式で出力してください（<speak>タグは不要）。
+以下のタグを文脈に応じて積極的に使用してください（Kazuha Neural TTSで使用可能なタグのみ）：
+- <break time="0.3s"/> : 話の区切りや間を入れる（文頭・文末・トピック切替）
+- <prosody rate="slow">テキスト</prosody> : ゆっくり話す（重要情報・地名・数字）
+- <prosody rate="fast">テキスト</prosody> : 速く話す（軽い相槌・前置き）
+- <prosody volume="loud">テキスト</prosody> : 大きく話す（強調・驚き）
+- <phoneme alphabet="x-amazon-pron-kana" ph="ごとう">五島</phoneme> : 難読地名の読み仮名
+<emphasis>タグは使用禁止（Neural TTSで非対応）。
+タグは必ず文の区切りで閉じてください（タグをまたいで文を終わらせないこと）。
+SSML以外のマークダウン記法（*、**、#など）は使わないでください。"""
 
 JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 車内の会話を聞いて、自分が介入すべきかどうかを判断してください。
@@ -624,8 +679,9 @@ class ResemblyzerDetector:
 
         for i, text in enumerate(RESEMBLE_REF_TEXTS):
             response = polly_client.synthesize_speech(
-                Text=text, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+                Text=_wrap_ssml(text), OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
                 VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
+                TextType="ssml",
             )
             pcm   = response["AudioStream"].read()
             audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -848,11 +904,13 @@ def do_cutin():
 
 # ---- Pollyで音声合成してキューに積む ----
 def enqueue_speech(text, polly_client, is_last=False):
-    if not text.strip():
+    ssml = _wrap_ssml(text)
+    if not ssml:
         return
     response = polly_client.synthesize_speech(
-        Text=text, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+        Text=ssml, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
         VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
+        TextType="ssml",
     )
     pcm_data = response["AudioStream"].read()
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -863,11 +921,13 @@ def enqueue_speech(text, polly_client, is_last=False):
 
 # ---- Pollyで直接再生（点呼用・同期） ----
 def speak_sync(text, polly_client):
-    if not text.strip():
+    ssml = _wrap_ssml(text)
+    if not ssml:
         return
     response = polly_client.synthesize_speech(
-        Text=text, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+        Text=ssml, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
         VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
+        TextType="ssml",
     )
     pcm_data = response["AudioStream"].read()
     audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -942,9 +1002,13 @@ def call_bedrock_and_speak(user_text, speaker):
             seg = polly_queue.get()
             if seg is None:
                 break
+            ssml = _wrap_ssml(seg)
+            if not ssml:
+                continue
             r = polly.synthesize_speech(
-                Text=seg, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
+                Text=ssml, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
                 VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
+                TextType="ssml",
             )
             pcm   = r["AudioStream"].read()
             audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -964,7 +1028,9 @@ def call_bedrock_and_speak(user_text, speaker):
             buffer += token
 
             should_split = False
-            if not first_sent and len(buffer) >= MIN_CHARS:
+            if _has_unclosed_ssml(buffer):
+                should_split = False  # SSMLタグが未閉じの間は分割しない
+            elif not first_sent and len(buffer) >= MIN_CHARS:
                 should_split = True
             elif first_sent and buffer.endswith(SENTENCE_ENDINGS):
                 should_split = True
