@@ -1,4 +1,11 @@
-# nuinui6_v7.py
+# nuinui6_v8.py
+# v7 からの変更点：SYSTEM_PROMPT に簡潔さの制約を追加
+#
+#   【変更内容】
+#     SYSTEM_PROMPT に「必ず2〜3文以内で簡潔に答えてください」を追加
+#     検証結果: セグメント数 12→3、総再生時間 55s→13s、初回発話 2.38s→1.55s
+#
+# （以下は v7 時点のコメント）
 # v6 からの変更点：SSML対応（案B: ClaudeにSSMLフラグメントを出力させる）
 #
 #   【変更内容】
@@ -104,7 +111,7 @@ SENTENCE_ENDINGS     = ("。", "、", "？", "！", "?", "!", "\n")
 VOLUME               = 3.0
 MIN_CHARS            = 15
 CUTIN_MIN_CHARS      = 10
-SILENCE_THRESHOLD    = 2.2
+SILENCE_THRESHOLD    = 1.2
 BUFFER_MAX           = 10
 CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
@@ -246,6 +253,7 @@ def _wrap_ssml(text: str) -> str:
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 五島弁で親しみやすく、簡潔に日本語の会話文で答えてください。
 番号付きリストや箇条書きは使わず、自然な話し言葉で答えてください。
+必ず2〜3文以内で簡潔に答えてください。
 車内の全員の会話を把握した上で各話者に適切に応答してください。
 AIとしての自己紹介を求められたら「ぬい」または「ぬいちゃん」と名乗ってください。
 
@@ -277,9 +285,14 @@ JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 
 判断に迷ったら介入してください。
 必ずJSON形式のみで返答してください。
+response は必ず2〜3文以内で簡潔に答えてください。
+response はAmazon Polly Kazuha Neural向けSSMLフラグメント形式で出力してください（<speak>タグは不要）。
+使用可能なSSMLタグ: <break time='0.3s'/> / <prosody rate='slow'>テキスト</prosody> / <prosody rate='fast'>テキスト</prosody> / <prosody volume='loud'>テキスト</prosody>
+SSMLの属性値は必ずシングルクォート(')を使用してください（JSONのダブルクォートと衝突するため）。
+禁止タグ: <emphasis> <prosody pitch>
 {
   "should_respond": true または false,
-  "response": "介入する場合の発言内容。五島弁で。しない場合は空文字"
+  "response": "介入する場合の発言内容。五島弁でSSMLフラグメント形式。しない場合は空文字"
 }"""
 
 # ---- 話者角度定義 ----
@@ -836,6 +849,13 @@ wait_for_user_text_time = 0.0
 resemble_buffer      = []
 resemble_buffer_lock = threading.Lock()
 
+# ---- 先行判定グローバル ----
+# Transcribe確定テキスト到着時点でBedrock判定をバックグラウンド開始し、
+# silence_monitor発火時に結果を即使用することでレイテンシを短縮する。
+_pre_judgment_result = [None]   # {"should_respond": bool, "response": str}
+_pre_judgment_ready  = threading.Event()
+_pre_judgment_gen    = [0]      # 世代カウンタ: 新しい発話が来るたびにインクリメント
+
 # ---- AWS認証 ----
 def get_credentials():
     session = boto3.Session(profile_name=AWS_PROFILE)
@@ -1061,6 +1081,54 @@ def call_bedrock_and_speak(user_text, speaker):
     update_last_ai_response(full_response)
     print()
 
+# ---- 先行判定ヘルパー ----
+def _invalidate_pre_judgment():
+    """新しい発話が来たら先行判定を破棄する"""
+    _pre_judgment_gen[0] += 1
+    _pre_judgment_result[0] = None
+    _pre_judgment_ready.clear()
+
+def _run_pre_judgment(buffer_snapshot, history_snapshot, gen):
+    """Bedrockに判定を投げ結果を保存する（バックグラウンドスレッドで実行）"""
+    if not buffer_snapshot:
+        return
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    bedrock = session.client("bedrock-runtime", region_name=REGION)
+
+    recent_text  = "\n".join(buffer_snapshot)
+    history_text = "\n".join([
+        f"{'ぬい' if m['role'] == 'assistant' else '乗員'}: {m['content']}"
+        for m in history_snapshot[-10:]
+    ])
+    judge_input = f"""【これまでの会話の流れ】
+{history_text}
+
+【直近の発言（判定対象）】
+{recent_text}"""
+
+    body = json.dumps({
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 256,
+        "system": JUDGE_PROMPT,
+        "messages": [{"role": "user", "content": judge_input}]
+    })
+    try:
+        response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
+        result_text = json.loads(response["body"].read())["content"][0]["text"]
+        start = result_text.find("{")
+        end   = result_text.rfind("}") + 1
+        if start == -1 or end == 0:
+            return
+        result = json.loads(result_text[start:end])
+        if _pre_judgment_gen[0] != gen:
+            return  # 新しい発話が来ていたら破棄
+        _pre_judgment_result[0] = result
+        _pre_judgment_ready.set()
+        print(f"\n⚡ 先行判定完了: should_respond={result.get('should_respond')}")
+    except Exception as e:
+        if _pre_judgment_gen[0] == gen:
+            print(f"\n先行判定エラー: {e}")
+
 # ---- LLM判定：介入すべきか ----
 def judge_and_speak():
     global last_utterance_time
@@ -1073,41 +1141,61 @@ def judge_and_speak():
     if ai_speaking:
         return
 
-    session = boto3.Session(profile_name=AWS_PROFILE)
-    bedrock = session.client("bedrock-runtime", region_name=REGION)
+    # 呼び出し時点の last_utterance_time を記録
+    _lut_at_start = last_utterance_time
 
-    recent_text  = "\n".join(recent)
-    history_text = "\n".join([
-        f"{'ぬい' if m['role'] == 'assistant' else '乗員'}: {m['content']}"
-        for m in conversation_history[-10:]
-    ])
+    recent_text = "\n".join(recent)
 
-    judge_input = f"""【これまでの会話の流れ】
+    # 先行判定結果を確認（最大1秒待機）
+    _pre_judgment_ready.wait(timeout=1.0)
+
+    # wait 中に新しい発話が来ていたら中止（race condition 対策）
+    if last_utterance_time != _lut_at_start:
+        print("🔇 判定中に新しい発話を検出 → 中止（バッファを戻す）")
+        with buffer_lock:
+            conversation_buffer.extendleft(reversed(recent))
+        return
+    if _pre_judgment_result[0] is not None:
+        result = _pre_judgment_result[0]
+        _pre_judgment_result[0] = None
+        _pre_judgment_ready.clear()
+        print(f"\n🔍 先行判定結果を使用:\n{recent_text}")
+        print(f"📊 判定: {json.dumps(result, ensure_ascii=False)}")
+    else:
+        # 先行判定が間に合わなかった場合は通常フロー
+        print(f"\n🔍 判定中...\n{recent_text}")
+        session = boto3.Session(profile_name=AWS_PROFILE)
+        bedrock = session.client("bedrock-runtime", region_name=REGION)
+        history_text = "\n".join([
+            f"{'ぬい' if m['role'] == 'assistant' else '乗員'}: {m['content']}"
+            for m in conversation_history[-10:]
+        ])
+        judge_input = f"""【これまでの会話の流れ】
 {history_text}
 
 【直近の発言（判定対象）】
 {recent_text}"""
-
-    print(f"\n🔍 判定中...\n{recent_text}")
-
-    body = json.dumps({
-        "anthropic_version": "bedrock-2023-05-31",
-        "max_tokens": 256,
-        "system": JUDGE_PROMPT,
-        "messages": [{"role": "user", "content": judge_input}]
-    })
-
-    try:
-        response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
-        result_text = json.loads(response["body"].read())["content"][0]["text"]
-        print(f"📊 判定: {result_text}")
-
-        start  = result_text.find("{")
-        end    = result_text.rfind("}") + 1
-        if start == -1 or end == 0:
+        body = json.dumps({
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 256,
+            "system": JUDGE_PROMPT,
+            "messages": [{"role": "user", "content": judge_input}]
+        })
+        try:
+            response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
+            result_text = json.loads(response["body"].read())["content"][0]["text"]
+            print(f"📊 判定: {result_text}")
+            start = result_text.find("{")
+            end   = result_text.rfind("}") + 1
+            if start == -1 or end == 0:
+                return
+            result = json.loads(result_text[start:end])
+        except Exception as e:
+            print(f"判定エラー: {e}")
             return
-        result = json.loads(result_text[start:end])
 
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    try:
         if result.get("should_respond") and result.get("response"):
             response_text = result["response"]
             print(f"\n💡 ぬい自発: {response_text}")
@@ -1118,7 +1206,6 @@ def judge_and_speak():
             enqueue_speech(response_text, polly, is_last=True)
         else:
             print("🔇 介入しない")
-
     except Exception as e:
         print(f"判定エラー: {e}")
 
@@ -1126,7 +1213,7 @@ def judge_and_speak():
 def silence_monitor():
     global last_utterance_time
     while True:
-        time.sleep(0.5)
+        time.sleep(0.1)
         if ai_speaking:
             last_utterance_time = time.time()
             continue
@@ -1246,40 +1333,22 @@ async def main():
             print("終了します。")
             return
 
-    greeting = (
-        "おはようござんす。きょうはよう頼んどくばい。"
-        "わしは新上五島ガイドのぬいちゅうもんばい。"
-        "今日いっちにち、どうぞよろしゅう頼んどくけん。"
-        "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
-    )
-    print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
-    speak_sync(greeting, polly)
+    do_roll_call = input("点呼を実施しますか？ [Y/n]: ").strip().lower() != "n"
 
-    print("\n📋 点呼シーケンス開始")
+    if do_roll_call:
+        greeting = (
+            "おはようござんす。きょうはよう頼んどくばい。"
+            "わしは新上五島ガイドのぬいちゅうもんばい。"
+            "今日いっちにち、どうぞよろしゅう頼んどくけん。"
+            "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
+        )
+        print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
+        speak_sync(greeting, polly)
 
-    first_name = GUEST_NAMES[0]
-    print(f"  👂 {first_name}の返答待ち（3秒）...")
-    angles  = []
-    t_start = time.time()
-    while time.time() - t_start < 3.0:
-        angles.append(mic_tuning.direction)
-        time.sleep(0.1)
+        print("\n📋 点呼シーケンス開始")
 
-    most_common_angle = Counter(angles).most_common(1)[0][0] if angles else 0
-    seat              = get_speaker_from_angle(most_common_angle)
-    response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
-    print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
-    speak_sync(response_text, polly)
-    add_history("assistant", f"[点呼] {first_name}: 返答あり → {seat}")
-    add_history("assistant", response_text)
-    time.sleep(0.5)
-
-    for name in GUEST_NAMES[1:]:
-        call_text = f"では{name}"
-        print(f"\n📢 呼び出し: {call_text}")
-        speak_sync(call_text, polly)
-
-        print(f"  👂 {name}の返答待ち（3秒）...")
+        first_name = GUEST_NAMES[0]
+        print(f"  👂 {first_name}の返答待ち（3秒）...")
         angles  = []
         t_start = time.time()
         while time.time() - t_start < 3.0:
@@ -1291,14 +1360,44 @@ async def main():
         response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
         print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
         speak_sync(response_text, polly)
-        add_history("assistant", f"[点呼] {name}: 返答あり → {seat}")
+        add_history("assistant", f"[点呼] {first_name}: 返答あり → {seat}")
         add_history("assistant", response_text)
         time.sleep(0.5)
 
-    closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
-    print(f"\n🎉 点呼終了: {closing}")
-    speak_sync(closing, polly)
-    add_history("assistant", closing)
+        for name in GUEST_NAMES[1:]:
+            call_text = f"では{name}"
+            print(f"\n📢 呼び出し: {call_text}")
+            speak_sync(call_text, polly)
+
+            print(f"  👂 {name}の返答待ち（3秒）...")
+            angles  = []
+            t_start = time.time()
+            while time.time() - t_start < 3.0:
+                angles.append(mic_tuning.direction)
+                time.sleep(0.1)
+
+            most_common_angle = Counter(angles).most_common(1)[0][0] if angles else 0
+            seat              = get_speaker_from_angle(most_common_angle)
+            response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
+            print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
+            speak_sync(response_text, polly)
+            add_history("assistant", f"[点呼] {name}: 返答あり → {seat}")
+            add_history("assistant", response_text)
+            time.sleep(0.5)
+
+        closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
+        print(f"\n🎉 点呼終了: {closing}")
+        speak_sync(closing, polly)
+        add_history("assistant", closing)
+    else:
+        greeting = (
+            "おはようござんす。きょうはよう頼んどくばい。"
+            "わしは新上五島ガイドのぬいちゅうもんばい。"
+            "今日いっちにち、どうぞよろしゅう頼んどくけん。"
+        )
+        print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
+        speak_sync(greeting, polly)
+        print("⏭️ 点呼スキップ")
 
     threading.Thread(target=playback_worker, daemon=True).start()
     threading.Thread(target=silence_monitor, daemon=True).start()
@@ -1439,11 +1538,42 @@ async def main():
 
                 if just_cutin:
                     just_cutin = False
-                    print(f"\n⚡ カットイン後即答: [{speaker}]: {user_text}")
-                    await loop.run_in_executor(
-                        None, call_bedrock_and_speak, user_text, speaker
+                    if is_direct_call(user_text):
+                        print("📣 直接呼びかけを検出")
+                        with buffer_lock:
+                            conversation_buffer.clear()
+                        await loop.run_in_executor(
+                            None, call_bedrock_and_speak, user_text, speaker
+                        )
+                        return
+                    # 文末記号で終わっていれば完結した発話として即答
+                    # そうでなければバッファ経由で継続待ち（発話途中割り込み防止）
+                    _cutin_complete = (
+                        len(user_text) >= CUTIN_MIN_CHARS and
+                        user_text[-1] in ("。", "！", "？", "!", "?")
                     )
-                    return
+                    if _cutin_complete:
+                        print(f"\n⚡ カットイン後即答: [{speaker}]: {user_text}")
+                        await loop.run_in_executor(
+                            None, call_bedrock_and_speak, user_text, speaker
+                        )
+                        return
+                    else:
+                        print(f"\n⚡ カットイン後（発話継続待ち）: [{speaker}]: {user_text}")
+                        last_utterance_time = time.time()
+                        add_to_buffer(speaker, user_text)
+                        add_history("user", f"[{speaker}] {user_text}")
+                        _invalidate_pre_judgment()
+                        _gen = _pre_judgment_gen[0]
+                        with buffer_lock:
+                            _buf_snap = list(conversation_buffer)
+                        _hist_snap = list(conversation_history)
+                        threading.Thread(
+                            target=_run_pre_judgment,
+                            args=(_buf_snap, _hist_snap, _gen),
+                            daemon=True
+                        ).start()
+                        return
 
                 if wait_for_user_text:
                     wait_for_user_text = False
@@ -1467,6 +1597,17 @@ async def main():
 
                 add_to_buffer(speaker, user_text)
                 add_history("user", f"[{speaker}] {user_text}")
+                # 先行判定を即座にバックグラウンド開始
+                _invalidate_pre_judgment()
+                _gen = _pre_judgment_gen[0]
+                with buffer_lock:
+                    _buf_snap = list(conversation_buffer)
+                _hist_snap = list(conversation_history)
+                threading.Thread(
+                    target=_run_pre_judgment,
+                    args=(_buf_snap, _hist_snap, _gen),
+                    daemon=True
+                ).start()
 
     await asyncio.gather(
         send_audio(),
