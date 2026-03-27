@@ -1,5 +1,21 @@
-# nuinui6_v8.py
-# v7 からの変更点：SYSTEM_PROMPT に簡潔さの制約を追加
+# nuinui7_v1.py
+# nuinui6 系からのアーキテクチャ刷新
+#
+#   【変更内容】
+#     会話バッファ・無音監視の廃止によるシンプル化
+#
+#     旧アーキテクチャ:
+#       ユーザー発話 → バッファ蓄積 → 無音1.5秒 → 判断 → 応答
+#
+#     新アーキテクチャ（3ケースのみ）:
+#       1. カットイン時       → call_bedrock_and_speak（判断スキップ）
+#       2. AI発話終了直後     → call_bedrock_and_speak（判断スキップ）
+#       3. それ以外           → judge_and_speak を即時実行（無音待ちなし）
+#
+#     廃止したもの:
+#       - conversation_buffer / buffer_lock / add_to_buffer / BUFFER_MAX
+#       - silence_monitor / SILENCE_THRESHOLD / last_utterance_time
+#       - 先行判定システム（_pre_judgment_*）
 #
 #   【変更内容】
 #     SYSTEM_PROMPT に「必ず2〜3文以内で簡潔に答えてください」を追加
@@ -111,8 +127,6 @@ SENTENCE_ENDINGS     = ("。", "、", "？", "！", "?", "!", "\n")
 VOLUME               = 3.0
 MIN_CHARS            = 15
 CUTIN_MIN_CHARS      = 10
-SILENCE_THRESHOLD    = 1.2
-BUFFER_MAX           = 10
 CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
 SPEAKER_WARMUP_MS    = 100
@@ -272,18 +286,19 @@ SSML以外のマークダウン記法（*、**、#など）は使わないでく
 JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 車内の会話を聞いて、自分が介入すべきかどうかを判断してください。
 
-【介入すべき場合（積極的に介入してください）】
+【介入すべき場合】
 - 「ぬい」「ぬいちゃん」など直接話しかけられた
-- 観光・移動・食事・天気・五島の情報など関連する話題
-- 困っている様子があり自分が助けになれる
-- 車で待つ・歩けないなど行動に関わる話題
-- 会話が一段落して自分の一言が場を助けられる
+- 「〜はどこ？」「〜を教えて」など情報を求めている
+- 「〜に行きたい」「〜が食べたい」など具体的な希望・要望
+- 困っている・迷っている様子があり自分が助けになれる
 
 【介入すべきでない場合】
+- 乗客同士が会話・雑談しているだけで情報を求めていない
+- 「〜したいなあ」「〜だよね」など感想や独り言
 - 完全に個人的な話で観光と無関係
 - すでに解決済みで追加情報不要
 
-判断に迷ったら介入してください。
+判断に迷ったら介入しないでください。
 必ずJSON形式のみで返答してください。
 response は必ず2〜3文以内で簡潔に答えてください。
 response はAmazon Polly Kazuha Neural向けSSMLフラグメント形式で出力してください（<speak>タグは不要）。
@@ -337,17 +352,6 @@ def add_history(role, content):
         conversation_history.pop(0)
         conversation_history.pop(0)
     save_history(conversation_history)
-
-# ---- 会話バッファ ----
-conversation_buffer = []
-last_utterance_time = time.time()
-buffer_lock         = threading.Lock()
-
-def add_to_buffer(speaker, text):
-    with buffer_lock:
-        conversation_buffer.append(f"{speaker}: {text}")
-        if len(conversation_buffer) > BUFFER_MAX:
-            conversation_buffer.pop(0)
 
 # ---- AIエコー照合 ----
 last_ai_response      = ""
@@ -846,15 +850,9 @@ just_cutin           = False
 cutin_in_progress    = False
 wait_for_user_text   = False
 wait_for_user_text_time = 0.0
+_last_speech_time    = 0.0   # 最後のtranscript（partial/final）到着時刻（judge_and_speak の中断判定用）
 resemble_buffer      = []
 resemble_buffer_lock = threading.Lock()
-
-# ---- 先行判定グローバル ----
-# Transcribe確定テキスト到着時点でBedrock判定をバックグラウンド開始し、
-# silence_monitor発火時に結果を即使用することでレイテンシを短縮する。
-_pre_judgment_result = [None]   # {"should_respond": bool, "response": str}
-_pre_judgment_ready  = threading.Event()
-_pre_judgment_gen    = [0]      # 世代カウンタ: 新しい発話が来るたびにインクリメント
 
 # ---- AWS認証 ----
 def get_credentials():
@@ -875,6 +873,20 @@ def playback_worker():
         if item is None:
             continue
         audio, is_last = item
+
+        if audio is None:
+            # 終了マーカー: 全セグメント再生完了を待って ai_speaking を解除
+            while True:
+                with _play_pcm_lock:
+                    if not _play_pcm:
+                        break
+                time.sleep(0.02)
+            time.sleep(0.05)  # 最終フレームの再生完了待ち
+            ai_speaking            = False
+            ai_speaking_ended_time = time.time()
+            resemblyzer_detector.reset()
+            continue
+
         if not ai_speaking:
             ai_speaking_start_time = time.time()
         ai_speaking = True
@@ -883,14 +895,15 @@ def playback_worker():
         # PCM バッファに積む（DuplexStream コールバックがフレームごとに消費）
         _playback_enqueue(audio)
 
+        # enqueue_speech パス（judge_and_speak など）は is_last=True で直接終了を通知
+        # call_bedrock_and_speak パスは (None, True) マーカーで終了するためここはスキップ
         if is_last and play_queue.empty():
-            # バッファが空になるまで待つ（= 再生完了）
             while True:
                 with _play_pcm_lock:
                     if not _play_pcm:
                         break
                 time.sleep(0.02)
-            time.sleep(0.05)  # 最終フレームの再生完了待ち
+            time.sleep(0.05)
             ai_speaking            = False
             ai_speaking_ended_time = time.time()
             resemblyzer_detector.reset()
@@ -1035,7 +1048,7 @@ def call_bedrock_and_speak(user_text, speaker):
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
             audio = add_warmup_noise(audio)
-            play_queue.put((audio, False))
+            play_queue.put((audio, False))  # is_last は終了マーカーで管理
 
     polly_thread = threading.Thread(target=polly_worker, daemon=True)
     polly_thread.start()
@@ -1070,41 +1083,35 @@ def call_bedrock_and_speak(user_text, speaker):
     polly_queue.put(None)
     polly_thread.join()
 
-    items = []
-    while not play_queue.empty():
-        items.append(play_queue.get())
-    for i, (audio, _) in enumerate(items):
-        play_queue.put((audio, i == len(items) - 1))
+    # Polly完了後に終了マーカーを投入（play_queueが空でも確実に届く）
+    play_queue.put((None, True))
 
     full_response = "".join(segments)
     add_history("assistant", full_response)
     update_last_ai_response(full_response)
     print()
 
-# ---- 先行判定ヘルパー ----
-def _invalidate_pre_judgment():
-    """新しい発話が来たら先行判定を破棄する"""
-    _pre_judgment_gen[0] += 1
-    _pre_judgment_result[0] = None
-    _pre_judgment_ready.clear()
-
-def _run_pre_judgment(buffer_snapshot, history_snapshot, gen):
-    """Bedrockに判定を投げ結果を保存する（バックグラウンドスレッドで実行）"""
-    if not buffer_snapshot:
+# ---- LLM判定：介入すべきか ----
+def judge_and_speak(user_text, speaker):
+    """final transcript 到着時に即時呼び出す。バッファ・無音待ちなし。"""
+    if ai_speaking:
         return
+
+    t_entry = time.time()   # 判定開始時刻（新発話到着チェック用）
     session = boto3.Session(profile_name=AWS_PROFILE)
     bedrock = session.client("bedrock-runtime", region_name=REGION)
 
-    recent_text  = "\n".join(buffer_snapshot)
     history_text = "\n".join([
         f"{'ぬい' if m['role'] == 'assistant' else '乗員'}: {m['content']}"
-        for m in history_snapshot[-10:]
+        for m in conversation_history[-10:]
     ])
     judge_input = f"""【これまでの会話の流れ】
 {history_text}
 
 【直近の発言（判定対象）】
-{recent_text}"""
+{speaker}: {user_text}"""
+
+    print(f"\n🔍 判定中... [{speaker}]: {user_text}")
 
     body = json.dumps({
         "anthropic_version": "bedrock-2023-05-31",
@@ -1115,91 +1122,25 @@ def _run_pre_judgment(buffer_snapshot, history_snapshot, gen):
     try:
         response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
         result_text = json.loads(response["body"].read())["content"][0]["text"]
+        print(f"📊 判定: {result_text}")
         start = result_text.find("{")
         end   = result_text.rfind("}") + 1
         if start == -1 or end == 0:
             return
         result = json.loads(result_text[start:end])
-        if _pre_judgment_gen[0] != gen:
-            return  # 新しい発話が来ていたら破棄
-        _pre_judgment_result[0] = result
-        _pre_judgment_ready.set()
-        print(f"\n⚡ 先行判定完了: should_respond={result.get('should_respond')}")
     except Exception as e:
-        if _pre_judgment_gen[0] == gen:
-            print(f"\n先行判定エラー: {e}")
-
-# ---- LLM判定：介入すべきか ----
-def judge_and_speak():
-    global last_utterance_time
-    with buffer_lock:
-        if not conversation_buffer:
-            return
-        recent = list(conversation_buffer)
-        conversation_buffer.clear()
-
-    if ai_speaking:
+        print(f"判定エラー: {e}")
         return
 
-    # 呼び出し時点の last_utterance_time を記録
-    _lut_at_start = last_utterance_time
-
-    recent_text = "\n".join(recent)
-
-    # 先行判定結果を確認（最大1秒待機）
-    _pre_judgment_ready.wait(timeout=1.0)
-
-    # wait 中に新しい発話が来ていたら中止（race condition 対策）
-    if last_utterance_time != _lut_at_start:
-        print("🔇 判定中に新しい発話を検出 → 中止（バッファを戻す）")
-        with buffer_lock:
-            conversation_buffer.extendleft(reversed(recent))
-        return
-    if _pre_judgment_result[0] is not None:
-        result = _pre_judgment_result[0]
-        _pre_judgment_result[0] = None
-        _pre_judgment_ready.clear()
-        print(f"\n🔍 先行判定結果を使用:\n{recent_text}")
-        print(f"📊 判定: {json.dumps(result, ensure_ascii=False)}")
-    else:
-        # 先行判定が間に合わなかった場合は通常フロー
-        print(f"\n🔍 判定中...\n{recent_text}")
-        session = boto3.Session(profile_name=AWS_PROFILE)
-        bedrock = session.client("bedrock-runtime", region_name=REGION)
-        history_text = "\n".join([
-            f"{'ぬい' if m['role'] == 'assistant' else '乗員'}: {m['content']}"
-            for m in conversation_history[-10:]
-        ])
-        judge_input = f"""【これまでの会話の流れ】
-{history_text}
-
-【直近の発言（判定対象）】
-{recent_text}"""
-        body = json.dumps({
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": 256,
-            "system": JUDGE_PROMPT,
-            "messages": [{"role": "user", "content": judge_input}]
-        })
-        try:
-            response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
-            result_text = json.loads(response["body"].read())["content"][0]["text"]
-            print(f"📊 判定: {result_text}")
-            start = result_text.find("{")
-            end   = result_text.rfind("}") + 1
-            if start == -1 or end == 0:
-                return
-            result = json.loads(result_text[start:end])
-        except Exception as e:
-            print(f"判定エラー: {e}")
-            return
-
-    session = boto3.Session(profile_name=AWS_PROFILE)
     try:
         if result.get("should_respond") and result.get("response"):
+            # 判定中に誰かが話していたら中止
+            if _last_speech_time > t_entry:
+                print("🔇 判定中に新発話を検出 → 中止")
+                return
             response_text = result["response"]
             print(f"\n💡 ぬい自発: {response_text}")
-            add_history("user",      f"[会話を聞いて] {recent_text}")
+            add_history("user",      f"[{speaker}] {user_text}")
             add_history("assistant", response_text)
             update_last_ai_response(response_text)
             polly = session.client("polly", region_name=REGION)
@@ -1208,27 +1149,6 @@ def judge_and_speak():
             print("🔇 介入しない")
     except Exception as e:
         print(f"判定エラー: {e}")
-
-# ---- 無音監視スレッド ----
-def silence_monitor():
-    global last_utterance_time
-    while True:
-        time.sleep(0.1)
-        if ai_speaking:
-            last_utterance_time = time.time()
-            continue
-        if just_cutin or wait_for_user_text:
-            last_utterance_time = time.time()
-            continue
-        elapsed = time.time() - last_utterance_time
-        with buffer_lock:
-            has_buffer = len(conversation_buffer) > 0
-        if has_buffer:
-            print(f"⏱️ 無音経過: {elapsed:.1f}秒 / {SILENCE_THRESHOLD}秒", end="\r")
-        if elapsed >= SILENCE_THRESHOLD and has_buffer:
-            last_utterance_time = time.time()
-            print(f"\n⏱️ {elapsed:.1f}秒の無音を検出 → 判定開始")
-            threading.Thread(target=judge_and_speak, daemon=True).start()
 
 # ---- Resemblyzer監視スレッド ----
 def resemblyzer_monitor(do_cutin_callback):
@@ -1304,8 +1224,6 @@ def is_direct_call(text):
 
 # ---- メイン ----
 async def main():
-    global last_utterance_time
-
     if os.path.exists(HISTORY_FILE):
         ans = input("前回の履歴をリセットしますか？ [y/N]: ").strip().lower()
         if ans == "y":
@@ -1400,7 +1318,6 @@ async def main():
         print("⏭️ 点呼スキップ")
 
     threading.Thread(target=playback_worker, daemon=True).start()
-    threading.Thread(target=silence_monitor, daemon=True).start()
     threading.Thread(
         target=resemblyzer_monitor,
         args=(do_cutin,),
@@ -1480,7 +1397,7 @@ async def main():
 
     class MyHandler(TranscriptResultStreamHandler):
         async def handle_transcript_event(self, event: TranscriptEvent):
-            global last_utterance_time, just_cutin, wait_for_user_text, wait_for_user_text_time
+            global just_cutin, wait_for_user_text, wait_for_user_text_time, _last_speech_time
             for result in event.transcript.results:
                 user_text = result.alternatives[0].transcript.strip()
                 user_text = fix_recognition(user_text)
@@ -1502,7 +1419,7 @@ async def main():
                 )
 
                 if result.is_partial:
-                    last_utterance_time = time.time()
+                    _last_speech_time = time.time()
                     if ai_speaking and len(user_text) >= 4:
                         if _cutin_cooldown:
                             print(f"\n🔕 AEC収束中・カットイン抑制(partial): {user_text}")
@@ -1515,6 +1432,9 @@ async def main():
                         print(f"\n✂️ partial補完カットイン: [{speaker}]: {user_text}")
                         do_cutin()
                     return
+
+                # transcript 到着を記録（judge_and_speak の中断判定用）
+                _last_speech_time = time.time()
 
                 if ai_speaking:
                     if _cutin_cooldown:
@@ -1538,42 +1458,11 @@ async def main():
 
                 if just_cutin:
                     just_cutin = False
-                    if is_direct_call(user_text):
-                        print("📣 直接呼びかけを検出")
-                        with buffer_lock:
-                            conversation_buffer.clear()
-                        await loop.run_in_executor(
-                            None, call_bedrock_and_speak, user_text, speaker
-                        )
-                        return
-                    # 文末記号で終わっていれば完結した発話として即答
-                    # そうでなければバッファ経由で継続待ち（発話途中割り込み防止）
-                    _cutin_complete = (
-                        len(user_text) >= CUTIN_MIN_CHARS and
-                        user_text[-1] in ("。", "！", "？", "!", "?")
+                    print(f"\n⚡ カットイン後即答: [{speaker}]: {user_text}")
+                    await loop.run_in_executor(
+                        None, call_bedrock_and_speak, user_text, speaker
                     )
-                    if _cutin_complete:
-                        print(f"\n⚡ カットイン後即答: [{speaker}]: {user_text}")
-                        await loop.run_in_executor(
-                            None, call_bedrock_and_speak, user_text, speaker
-                        )
-                        return
-                    else:
-                        print(f"\n⚡ カットイン後（発話継続待ち）: [{speaker}]: {user_text}")
-                        last_utterance_time = time.time()
-                        add_to_buffer(speaker, user_text)
-                        add_history("user", f"[{speaker}] {user_text}")
-                        _invalidate_pre_judgment()
-                        _gen = _pre_judgment_gen[0]
-                        with buffer_lock:
-                            _buf_snap = list(conversation_buffer)
-                        _hist_snap = list(conversation_history)
-                        threading.Thread(
-                            target=_run_pre_judgment,
-                            args=(_buf_snap, _hist_snap, _gen),
-                            daemon=True
-                        ).start()
-                        return
+                    return
 
                 if wait_for_user_text:
                     wait_for_user_text = False
@@ -1584,30 +1473,17 @@ async def main():
                     return
 
                 print(f"\n👤 [{speaker} {angle}°]: {user_text}")
-                last_utterance_time = time.time()
 
                 if is_direct_call(user_text):
                     print("📣 直接呼びかけを検出")
-                    with buffer_lock:
-                        conversation_buffer.clear()
                     await loop.run_in_executor(
                         None, call_bedrock_and_speak, user_text, speaker
                     )
                     return
 
-                add_to_buffer(speaker, user_text)
-                add_history("user", f"[{speaker}] {user_text}")
-                # 先行判定を即座にバックグラウンド開始
-                _invalidate_pre_judgment()
-                _gen = _pre_judgment_gen[0]
-                with buffer_lock:
-                    _buf_snap = list(conversation_buffer)
-                _hist_snap = list(conversation_history)
-                threading.Thread(
-                    target=_run_pre_judgment,
-                    args=(_buf_snap, _hist_snap, _gen),
-                    daemon=True
-                ).start()
+                await loop.run_in_executor(
+                    None, judge_and_speak, user_text, speaker
+                )
 
     await asyncio.gather(
         send_audio(),
