@@ -1,5 +1,9 @@
-# nuinui8_v1.py
-# nuinui7_v1 からの変更点：TTS を AWS Polly → Google Cloud TTS (Chirp3-HD-Vindemiatrix) に変更
+# nuinui9_v1.py
+# nuinui8_v1 からの変更点：GCP TTS をストリーミング方式に変更（call_bedrock_and_speak）
+#   - texttospeech_v1beta1.StreamingSynthesize を使用
+#   - Bedrockのセグメントを単一gRPCストリームに流し続ける → 初音までの遅延を短縮
+#   - ストリーミングレスポンスはWAVヘッダーなしのraw PCM → wave解析不要
+#   - speak_sync / enqueue_speech / calibrate は非ストリーミングのまま（短文のため）
 #
 # nuinui7_v1.py
 # nuinui6 系からのアーキテクチャ刷新
@@ -107,7 +111,7 @@ import os
 import io
 import wave
 import time
-from google.cloud import texttospeech
+from google.cloud import texttospeech_v1beta1 as texttospeech
 import ctypes
 import ctypes.util
 import usb.core
@@ -283,6 +287,36 @@ def _gcp_synthesize_pcm(tts_client, ssml: str) -> np.ndarray:
     with wave.open(io.BytesIO(response.audio_content)) as wf:
         pcm = wf.readframes(wf.getnframes())
     return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+def _gcp_stream_segment(seg: str):
+    """1セグメントをストリーミングTTSで処理してplay_queueに積む（raw PCM・WAVヘッダーなし）
+    req_gen()は即座に全アイテムをyieldするためgRPCのブロッキング問題が発生しない。"""
+    ssml = _wrap_ssml(seg)
+    if not ssml:
+        return
+
+    def req_gen():
+        yield texttospeech.StreamingSynthesizeRequest(
+            streaming_config=texttospeech.StreamingSynthesizeConfig(
+                voice=texttospeech.VoiceSelectionParams(language_code="ja-JP", name=VOICE_ID),
+                audio_config=texttospeech.AudioConfig(
+                    audio_encoding=texttospeech.AudioEncoding.LINEAR16,
+                    sample_rate_hertz=SAMPLE_RATE,
+                ),
+            )
+        )
+        yield texttospeech.StreamingSynthesizeRequest(
+            input=texttospeech.StreamingSynthesisInput(text=ssml)
+        )
+
+    for r in _tts_client.streaming_synthesize(req_gen()):
+        if not r.audio_content:
+            continue
+        pcm = np.frombuffer(r.audio_content, dtype=np.int16).astype(np.float32) / 32768.0
+        pcm = np.clip(pcm * VOLUME, -1.0, 1.0)
+        pcm = np.ascontiguousarray(pcm.copy())
+        pcm = add_warmup_noise(pcm)
+        play_queue.put((pcm, False))
 
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
@@ -1009,11 +1043,10 @@ def speak_sync(text, tts_client):
 
     update_last_ai_response(text)
 
-# ---- Bedrockストリーミング → GCP TTSワーカーで直列再生 ----
+# ---- Bedrockストリーミング → GCP TTSストリーミングで直列再生 ----
 def call_bedrock_and_speak(user_text, speaker):
-    session    = boto3.Session(profile_name=AWS_PROFILE)
-    bedrock    = session.client("bedrock-runtime", region_name=REGION)
-    tts_client = _tts_client
+    session = boto3.Session(profile_name=AWS_PROFILE)
+    bedrock = session.client("bedrock-runtime", region_name=REGION)
 
     labeled_text = f"[{speaker}] {user_text}"
     add_history("user", labeled_text)
@@ -1031,9 +1064,9 @@ def call_bedrock_and_speak(user_text, speaker):
         modelId=MODEL_ID, body=body
     )
 
-    buffer      = ""
-    segments    = []
-    first_sent  = False
+    buffer     = ""
+    segments   = []
+    first_sent = False
     tts_queue = queue.Queue()
 
     def tts_worker():
@@ -1041,14 +1074,7 @@ def call_bedrock_and_speak(user_text, speaker):
             seg = tts_queue.get()
             if seg is None:
                 break
-            ssml = _wrap_ssml(seg)
-            if not ssml:
-                continue
-            audio = _gcp_synthesize_pcm(tts_client, ssml)
-            audio = np.clip(audio * VOLUME, -1.0, 1.0)
-            audio = np.ascontiguousarray(audio.copy())
-            audio = add_warmup_noise(audio)
-            play_queue.put((audio, False))  # is_last は終了マーカーで管理
+            _gcp_stream_segment(seg)
 
     tts_thread = threading.Thread(target=tts_worker, daemon=True)
     tts_thread.start()
@@ -1083,7 +1109,7 @@ def call_bedrock_and_speak(user_text, speaker):
     tts_queue.put(None)
     tts_thread.join()
 
-    # TTS完了後に終了マーカーを投入（play_queueが空でも確実に届く）
+    # 終了マーカーを投入（play_queueが空でも確実に届く）
     play_queue.put((None, True))
 
     full_response = "".join(segments)
