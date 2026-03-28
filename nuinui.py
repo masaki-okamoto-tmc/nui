@@ -1,5 +1,5 @@
-# nuinui8_v1.py
-# nuinui7_v1 からの変更点：TTS を AWS Polly → Google Cloud TTS (Chirp3-HD-Vindemiatrix) に変更
+# nuinui8_v2.py
+# nuinui8_v1 からの変更点：SSML処理を削除してプレーンテキストTTSに変更
 #
 # nuinui7_v1.py
 # nuinui6 系からのアーキテクチャ刷新
@@ -96,7 +96,6 @@
 #   その他は v6 と完全に同一
 
 import asyncio
-import re
 import sounddevice as sd
 import numpy as np
 import boto3
@@ -239,39 +238,9 @@ def fix_recognition(text):
         text = text.replace(wrong, correct)
     return text
 
-def _has_unclosed_ssml(text: str) -> bool:
-    """バッファに未閉じのSSMLがあれば True を返す。
-    2つのケースを検出する：
-      1. タグの途中（例: バッファ末尾が "<prosody rate=" など）
-      2. 開きタグ > 閉じタグ（例: <prosody>テキスト で </prosody> がまだ来ていない）
-    """
-    # ケース1: < が > より多い → タグ文字の途中
-    if text.count('<') > text.count('>'):
-        return True
-    # ケース2: 開きタグと閉じタグの対応を確認
-    depth = 0
-    for m in re.finditer(r'<(/?)(\w[\w-]*)([^>]*?)(/?)>', text):
-        is_close = m.group(1) == '/'
-        is_self  = m.group(4) == '/'
-        if is_self:
-            pass  # <break .../> など自己完結タグは無視
-        elif is_close:
-            depth -= 1
-        else:
-            depth += 1
-    return depth > 0
-
-def _wrap_ssml(text: str) -> str:
-    """テキストを <speak>...</speak> でラップして GCP TTS に渡す SSML を生成する。
-    テキストが空の場合は空文字を返す。"""
-    text = text.strip()
-    if not text:
-        return ""
-    return f"<speak>{text}</speak>"
-
-def _gcp_synthesize_pcm(tts_client, ssml: str) -> np.ndarray:
-    """GCP TTS SSML → float32 numpy配列（WAVヘッダーを除去）"""
-    synthesis_input = texttospeech.SynthesisInput(ssml=ssml)
+def _gcp_synthesize_pcm(tts_client, text: str) -> np.ndarray:
+    """GCP TTS プレーンテキスト → float32 numpy配列（WAVヘッダーを除去）"""
+    synthesis_input = texttospeech.SynthesisInput(text=text)
     voice = texttospeech.VoiceSelectionParams(language_code="ja-JP", name=VOICE_ID)
     audio_config = texttospeech.AudioConfig(
         audio_encoding=texttospeech.AudioEncoding.LINEAR16,
@@ -292,15 +261,8 @@ SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です�
 車内の全員の会話を把握した上で各話者に適切に応答してください。
 AIとしての自己紹介を求められたら「ぬい」または「ぬいちゃん」と名乗ってください。
 
-【音声合成SSML指示】
-回答はGoogle Cloud TTSのSSMLフラグメント形式で出力してください（<speak>タグは不要）。
-以下のタグを文脈に応じて積極的に使用してください：
-- <break time="0.3s"/> : 話の区切りや間を入れる（文頭・文末・トピック切替）
-- <prosody rate="slow">テキスト</prosody> : ゆっくり話す（重要情報・地名・数字）
-- <prosody rate="fast">テキスト</prosody> : 速く話す（軽い相槌・前置き）
-- <prosody volume="loud">テキスト</prosody> : 大きく話す（強調・驚き）
-タグは必ず文の区切りで閉じてください（タグをまたいで文を終わらせないこと）。
-SSML以外のマークダウン記法（*、**、#など）は使わないでください。"""
+マークダウン記法（*、**、#など）は使わないでください。
+XMLタグやSSMLタグ（<break>、<prosody>など）は一切使わないでください。"""
 
 JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 車内の会話を聞いて、自分が介入すべきかどうかを判断してください。
@@ -320,13 +282,10 @@ JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 判断に迷ったら介入しないでください。
 必ずJSON形式のみで返答してください。
 response は必ず2〜3文以内で簡潔に答えてください。
-response はGoogle Cloud TTS向けSSMLフラグメント形式で出力してください（<speak>タグは不要）。
-使用可能なSSMLタグ: <break time='0.3s'/> / <prosody rate='slow'>テキスト</prosody> / <prosody rate='fast'>テキスト</prosody> / <prosody volume='loud'>テキスト</prosody>
-SSMLの属性値は必ずシングルクォート(')を使用してください（JSONのダブルクォートと衝突するため）。
-禁止タグ: <prosody pitch>
+response にXMLタグやSSMLタグ（<break>、<prosody>など）は一切使わないでください。
 {
   "should_respond": true または false,
-  "response": "介入する場合の発言内容。五島弁でSSMLフラグメント形式。しない場合は空文字"
+  "response": "介入する場合の発言内容。五島弁のプレーンテキスト。しない場合は空文字"
 }"""
 
 # ---- 話者角度定義 ----
@@ -714,7 +673,7 @@ class ResemblyzerDetector:
         aec_residuals  = []   # v2: AEC残留RMS（収束後 texts 3-5 で測定）
 
         for i, text in enumerate(RESEMBLE_REF_TEXTS):
-            audio = _gcp_synthesize_pcm(tts_client, _wrap_ssml(text))
+            audio = _gcp_synthesize_pcm(tts_client, text)
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
 
@@ -955,10 +914,9 @@ def do_cutin():
 
 # ---- GCP TTSで音声合成してキューに積む ----
 def enqueue_speech(text, tts_client, is_last=False):
-    ssml = _wrap_ssml(text)
-    if not ssml:
+    if not text.strip():
         return
-    audio = _gcp_synthesize_pcm(tts_client, ssml)
+    audio = _gcp_synthesize_pcm(tts_client, text)
     audio = np.clip(audio * VOLUME, -1.0, 1.0)
     audio = np.ascontiguousarray(audio.copy())
     audio = add_warmup_noise(audio)
@@ -966,10 +924,9 @@ def enqueue_speech(text, tts_client, is_last=False):
 
 # ---- GCP TTSで直接再生（点呼用・同期） ----
 def speak_sync(text, tts_client):
-    ssml = _wrap_ssml(text)
-    if not ssml:
+    if not text.strip():
         return
-    audio = _gcp_synthesize_pcm(tts_client, ssml)
+    audio = _gcp_synthesize_pcm(tts_client, text)
     audio = np.clip(audio * VOLUME, -1.0, 1.0)
     audio = np.ascontiguousarray(audio.copy())
     audio = add_warmup_noise(audio)
@@ -1041,10 +998,9 @@ def call_bedrock_and_speak(user_text, speaker):
             seg = tts_queue.get()
             if seg is None:
                 break
-            ssml = _wrap_ssml(seg)
-            if not ssml:
+            if not seg.strip():
                 continue
-            audio = _gcp_synthesize_pcm(tts_client, ssml)
+            audio = _gcp_synthesize_pcm(tts_client, seg)
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
             audio = add_warmup_noise(audio)
@@ -1061,9 +1017,7 @@ def call_bedrock_and_speak(user_text, speaker):
             buffer += token
 
             should_split = False
-            if _has_unclosed_ssml(buffer):
-                should_split = False  # SSMLタグが未閉じの間は分割しない
-            elif not first_sent and len(buffer) >= MIN_CHARS:
+            if not first_sent and len(buffer) >= MIN_CHARS:
                 should_split = True
             elif first_sent and buffer.endswith(SENTENCE_ENDINGS):
                 should_split = True
