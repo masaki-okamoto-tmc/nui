@@ -1,3 +1,6 @@
+# nuinui8_v1.py
+# nuinui7_v1 からの変更点：TTS を AWS Polly → Google Cloud TTS (Chirp3-HD-Vindemiatrix) に変更
+#
 # nuinui7_v1.py
 # nuinui6 系からのアーキテクチャ刷新
 #
@@ -101,7 +104,10 @@ import json
 import threading
 import queue
 import os
+import io
+import wave
 import time
+from google.cloud import texttospeech
 import ctypes
 import ctypes.util
 import usb.core
@@ -122,7 +128,7 @@ CHUNK_SIZE           = 1024
 REGION               = "ap-northeast-1"
 AWS_PROFILE          = "toro"
 MODEL_ID             = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
-VOICE_ID             = "Kazuha"
+VOICE_ID             = "ja-JP-Chirp3-HD-Vindemiatrix"
 SENTENCE_ENDINGS     = ("。", "、", "？", "！", "?", "!", "\n")
 VOLUME               = 3.0
 MIN_CHARS            = 15
@@ -256,12 +262,27 @@ def _has_unclosed_ssml(text: str) -> bool:
     return depth > 0
 
 def _wrap_ssml(text: str) -> str:
-    """テキストを <speak>...</speak> でラップして Polly に渡す SSML を生成する。
+    """テキストを <speak>...</speak> でラップして GCP TTS に渡す SSML を生成する。
     テキストが空の場合は空文字を返す。"""
     text = text.strip()
     if not text:
         return ""
     return f"<speak>{text}</speak>"
+
+def _gcp_synthesize_pcm(tts_client, ssml: str) -> np.ndarray:
+    """GCP TTS SSML → float32 numpy配列（WAVヘッダーを除去）"""
+    synthesis_input = texttospeech.SynthesisInput(ssml=ssml)
+    voice = texttospeech.VoiceSelectionParams(language_code="ja-JP", name=VOICE_ID)
+    audio_config = texttospeech.AudioConfig(
+        audio_encoding=texttospeech.AudioEncoding.LINEAR16,
+        sample_rate_hertz=SAMPLE_RATE,
+    )
+    response = tts_client.synthesize_speech(
+        input=synthesis_input, voice=voice, audio_config=audio_config
+    )
+    with wave.open(io.BytesIO(response.audio_content)) as wf:
+        pcm = wf.readframes(wf.getnframes())
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
@@ -272,14 +293,12 @@ SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です�
 AIとしての自己紹介を求められたら「ぬい」または「ぬいちゃん」と名乗ってください。
 
 【音声合成SSML指示】
-回答はAmazon PollyのSSMLフラグメント形式で出力してください（<speak>タグは不要）。
-以下のタグを文脈に応じて積極的に使用してください（Kazuha Neural TTSで使用可能なタグのみ）：
+回答はGoogle Cloud TTSのSSMLフラグメント形式で出力してください（<speak>タグは不要）。
+以下のタグを文脈に応じて積極的に使用してください：
 - <break time="0.3s"/> : 話の区切りや間を入れる（文頭・文末・トピック切替）
 - <prosody rate="slow">テキスト</prosody> : ゆっくり話す（重要情報・地名・数字）
 - <prosody rate="fast">テキスト</prosody> : 速く話す（軽い相槌・前置き）
 - <prosody volume="loud">テキスト</prosody> : 大きく話す（強調・驚き）
-- <phoneme alphabet="x-amazon-pron-kana" ph="ごとう">五島</phoneme> : 難読地名の読み仮名
-<emphasis>タグは使用禁止（Neural TTSで非対応）。
 タグは必ず文の区切りで閉じてください（タグをまたいで文を終わらせないこと）。
 SSML以外のマークダウン記法（*、**、#など）は使わないでください。"""
 
@@ -301,10 +320,10 @@ JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 判断に迷ったら介入しないでください。
 必ずJSON形式のみで返答してください。
 response は必ず2〜3文以内で簡潔に答えてください。
-response はAmazon Polly Kazuha Neural向けSSMLフラグメント形式で出力してください（<speak>タグは不要）。
+response はGoogle Cloud TTS向けSSMLフラグメント形式で出力してください（<speak>タグは不要）。
 使用可能なSSMLタグ: <break time='0.3s'/> / <prosody rate='slow'>テキスト</prosody> / <prosody rate='fast'>テキスト</prosody> / <prosody volume='loud'>テキスト</prosody>
 SSMLの属性値は必ずシングルクォート(')を使用してください（JSONのダブルクォートと衝突するため）。
-禁止タグ: <emphasis> <prosody pitch>
+禁止タグ: <prosody pitch>
 {
   "should_respond": true または false,
   "response": "介入する場合の発言内容。五島弁でSSMLフラグメント形式。しない場合は空文字"
@@ -686,7 +705,7 @@ class ResemblyzerDetector:
         aec = np.concatenate(recorded_aec) if recorded_aec else np.zeros(SAMPLE_RATE, dtype=np.float32)
         return raw, aec
 
-    def calibrate(self, polly_client):
+    def calibrate(self, tts_client):
         global CUTIN_THRESHOLD, VAD_THRESHOLD
         print("\n🔧 Resemblyzer キャリブレーション開始...")
         ref_embeddings = []
@@ -695,13 +714,7 @@ class ResemblyzerDetector:
         aec_residuals  = []   # v2: AEC残留RMS（収束後 texts 3-5 で測定）
 
         for i, text in enumerate(RESEMBLE_REF_TEXTS):
-            response = polly_client.synthesize_speech(
-                Text=_wrap_ssml(text), OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
-                VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
-                TextType="ssml",
-            )
-            pcm   = response["AudioStream"].read()
-            audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            audio = _gcp_synthesize_pcm(tts_client, _wrap_ssml(text))
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
 
@@ -854,6 +867,11 @@ _last_speech_time    = 0.0   # 最後のtranscript（partial/final）到着時�
 resemble_buffer      = []
 resemble_buffer_lock = threading.Lock()
 
+# ---- GCP TTS クライアント（起動時に1回だけ作成し使い回す） ----
+_tts_client = texttospeech.TextToSpeechClient(
+    client_options={"api_key": os.environ.get("GOOGLE_API_KEY")}
+)
+
 # ---- AWS認証 ----
 def get_credentials():
     session = boto3.Session(profile_name=AWS_PROFILE)
@@ -935,39 +953,27 @@ def do_cutin():
     aec_canceller.reset()
     print("🎤 カットイン後の録音再開")
 
-# ---- Pollyで音声合成してキューに積む ----
-def enqueue_speech(text, polly_client, is_last=False):
+# ---- GCP TTSで音声合成してキューに積む ----
+def enqueue_speech(text, tts_client, is_last=False):
     ssml = _wrap_ssml(text)
     if not ssml:
         return
-    response = polly_client.synthesize_speech(
-        Text=ssml, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
-        VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
-        TextType="ssml",
-    )
-    pcm_data = response["AudioStream"].read()
-    audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
-    audio    = np.clip(audio * VOLUME, -1.0, 1.0)
-    audio    = np.ascontiguousarray(audio.copy())
-    audio    = add_warmup_noise(audio)
+    audio = _gcp_synthesize_pcm(tts_client, ssml)
+    audio = np.clip(audio * VOLUME, -1.0, 1.0)
+    audio = np.ascontiguousarray(audio.copy())
+    audio = add_warmup_noise(audio)
     play_queue.put((audio, is_last))
 
-# ---- Pollyで直接再生（点呼用・同期） ----
-def speak_sync(text, polly_client):
+# ---- GCP TTSで直接再生（点呼用・同期） ----
+def speak_sync(text, tts_client):
     ssml = _wrap_ssml(text)
     if not ssml:
         return
-    response = polly_client.synthesize_speech(
-        Text=ssml, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
-        VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
-        TextType="ssml",
-    )
-    pcm_data = response["AudioStream"].read()
-    audio    = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
-    audio    = np.clip(audio * VOLUME, -1.0, 1.0)
-    audio    = np.ascontiguousarray(audio.copy())
-    audio    = add_warmup_noise(audio)
-    audio    = np.ascontiguousarray(audio.copy())
+    audio = _gcp_synthesize_pcm(tts_client, ssml)
+    audio = np.clip(audio * VOLUME, -1.0, 1.0)
+    audio = np.ascontiguousarray(audio.copy())
+    audio = add_warmup_noise(audio)
+    audio = np.ascontiguousarray(audio.copy())
 
     # playback_worker と同じ DuplexStream 方式で再生しながら push_ref
     play_pos = [0]
@@ -1003,11 +1009,11 @@ def speak_sync(text, polly_client):
 
     update_last_ai_response(text)
 
-# ---- Bedrockストリーミング → Pollyワーカーで直列再生 ----
+# ---- Bedrockストリーミング → GCP TTSワーカーで直列再生 ----
 def call_bedrock_and_speak(user_text, speaker):
-    session = boto3.Session(profile_name=AWS_PROFILE)
-    bedrock = session.client("bedrock-runtime", region_name=REGION)
-    polly   = session.client("polly", region_name=REGION)
+    session    = boto3.Session(profile_name=AWS_PROFILE)
+    bedrock    = session.client("bedrock-runtime", region_name=REGION)
+    tts_client = _tts_client
 
     labeled_text = f"[{speaker}] {user_text}"
     add_history("user", labeled_text)
@@ -1028,30 +1034,24 @@ def call_bedrock_and_speak(user_text, speaker):
     buffer      = ""
     segments    = []
     first_sent  = False
-    polly_queue = queue.Queue()
+    tts_queue = queue.Queue()
 
-    def polly_worker():
+    def tts_worker():
         while True:
-            seg = polly_queue.get()
+            seg = tts_queue.get()
             if seg is None:
                 break
             ssml = _wrap_ssml(seg)
             if not ssml:
                 continue
-            r = polly.synthesize_speech(
-                Text=ssml, OutputFormat="pcm", SampleRate=str(SAMPLE_RATE),
-                VoiceId=VOICE_ID, Engine="neural", LanguageCode="ja-JP",
-                TextType="ssml",
-            )
-            pcm   = r["AudioStream"].read()
-            audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            audio = _gcp_synthesize_pcm(tts_client, ssml)
             audio = np.clip(audio * VOLUME, -1.0, 1.0)
             audio = np.ascontiguousarray(audio.copy())
             audio = add_warmup_noise(audio)
             play_queue.put((audio, False))  # is_last は終了マーカーで管理
 
-    polly_thread = threading.Thread(target=polly_worker, daemon=True)
-    polly_thread.start()
+    tts_thread = threading.Thread(target=tts_worker, daemon=True)
+    tts_thread.start()
 
     for event in response["body"]:
         chunk = json.loads(event["chunk"]["bytes"])
@@ -1074,16 +1074,16 @@ def call_bedrock_and_speak(user_text, speaker):
                 if seg:
                     segments.append(seg)
                     first_sent = True
-                    polly_queue.put(seg)
+                    tts_queue.put(seg)
 
     if buffer.strip():
         segments.append(buffer.strip())
-        polly_queue.put(buffer.strip())
+        tts_queue.put(buffer.strip())
 
-    polly_queue.put(None)
-    polly_thread.join()
+    tts_queue.put(None)
+    tts_thread.join()
 
-    # Polly完了後に終了マーカーを投入（play_queueが空でも確実に届く）
+    # TTS完了後に終了マーカーを投入（play_queueが空でも確実に届く）
     play_queue.put((None, True))
 
     full_response = "".join(segments)
@@ -1143,8 +1143,7 @@ def judge_and_speak(user_text, speaker):
             add_history("user",      f"[{speaker}] {user_text}")
             add_history("assistant", response_text)
             update_last_ai_response(response_text)
-            polly = session.client("polly", region_name=REGION)
-            enqueue_speech(response_text, polly, is_last=True)
+            enqueue_speech(response_text, _tts_client, is_last=True)
         else:
             print("🔇 介入しない")
     except Exception as e:
@@ -1237,9 +1236,7 @@ async def main():
     # v7: echo_canceller.calibrate() → aec_canceller.calibrate()
     aec_canceller.calibrate()
 
-    session = boto3.Session(profile_name=AWS_PROFILE)
-    polly   = session.client("polly", region_name=REGION)
-    resemblyzer_detector.calibrate(polly)
+    resemblyzer_detector.calibrate(_tts_client)
 
     print("\n" + "=" * 50)
     print("キャリブレーション完了。サービスを開始しますか？")
@@ -1261,7 +1258,7 @@ async def main():
             "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
         )
         print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
-        speak_sync(greeting, polly)
+        speak_sync(greeting, _tts_client)
 
         print("\n📋 点呼シーケンス開始")
 
@@ -1277,7 +1274,7 @@ async def main():
         seat              = get_speaker_from_angle(most_common_angle)
         response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
         print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
-        speak_sync(response_text, polly)
+        speak_sync(response_text, _tts_client)
         add_history("assistant", f"[点呼] {first_name}: 返答あり → {seat}")
         add_history("assistant", response_text)
         time.sleep(0.5)
@@ -1285,7 +1282,7 @@ async def main():
         for name in GUEST_NAMES[1:]:
             call_text = f"では{name}"
             print(f"\n📢 呼び出し: {call_text}")
-            speak_sync(call_text, polly)
+            speak_sync(call_text, _tts_client)
 
             print(f"  👂 {name}の返答待ち（3秒）...")
             angles  = []
@@ -1298,14 +1295,14 @@ async def main():
             seat              = get_speaker_from_angle(most_common_angle)
             response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
             print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
-            speak_sync(response_text, polly)
+            speak_sync(response_text, _tts_client)
             add_history("assistant", f"[点呼] {name}: 返答あり → {seat}")
             add_history("assistant", response_text)
             time.sleep(0.5)
 
         closing = "ほいじゃあ、今日いっちにち五島観光ば楽しもうでな。"
         print(f"\n🎉 点呼終了: {closing}")
-        speak_sync(closing, polly)
+        speak_sync(closing, _tts_client)
         add_history("assistant", closing)
     else:
         greeting = (
@@ -1314,7 +1311,7 @@ async def main():
             "今日いっちにち、どうぞよろしゅう頼んどくけん。"
         )
         print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
-        speak_sync(greeting, polly)
+        speak_sync(greeting, _tts_client)
         print("⏭️ 点呼スキップ")
 
     threading.Thread(target=playback_worker, daemon=True).start()
