@@ -267,60 +267,14 @@ _RESAMPLE_UP      = 2                        # 24000→16000 = 2/3
 _RESAMPLE_DOWN    = 3
 _MIN_BUF_SAMPLES  = int(0.2 * SAMPLE_RATE)  # 再生開始前の最小バッファ（200ms）
 
-def _gcp_stream_segment(seg: str):
-    """1セグメントをストリーミングTTSで処理してplay_queueに積む。
-    方式C: 200ms分バッファが溜まり次第 play_queue に投入して再生開始し、
-    以降のチャンクも順次投入する（初音 ~300ms）。
-    scipy.resample_poly で 24kHz→16kHz 変換（チャンク跨ぎは一括処理で対応）。
-    """
-    if not seg.strip():
+def _flush_pre_buf(pre_buf):
+    """再生開始前バッファを一括リサンプリングして play_queue に投入する（warmup付き）。"""
+    if not pre_buf:
         return
-
-    requests = [
-        texttospeech.StreamingSynthesizeRequest(
-            streaming_config=texttospeech.StreamingSynthesizeConfig(
-                voice=texttospeech.VoiceSelectionParams(language_code="ja-JP", name=VOICE_ID),
-            )
-        ),
-        texttospeech.StreamingSynthesizeRequest(
-            input=texttospeech.StreamingSynthesisInput(text=seg)
-        ),
-    ]
-
-    client = texttospeech.TextToSpeechClient()  # 毎回新規クライアント（gRPCスレッド問題を回避）
-
-    pre_buf   = []      # 再生開始前の蓄積バッファ（生チャンク）
-    pre_len   = 0       # 蓄積済みサンプル数（リサンプリング後換算）
-    started   = False
-
-    for r in client.streaming_synthesize(iter(requests)):
-        if not r.audio_content:
-            continue
-
-        pcm = np.frombuffer(r.audio_content, dtype=np.int16).astype(np.float32) / 32768.0
-
-        if not started:
-            pre_buf.append(pcm)
-            pre_len += int(len(pcm) * _RESAMPLE_UP / _RESAMPLE_DOWN)
-            if pre_len >= _MIN_BUF_SAMPLES:
-                # 溜まったバッファをまとめてリサンプリングして投入
-                combined = np.concatenate(pre_buf)
-                resampled = scipy.signal.resample_poly(combined, _RESAMPLE_UP, _RESAMPLE_DOWN).astype(np.float32)
-                resampled = np.clip(resampled * VOLUME, -1.0, 1.0)
-                play_queue.put((add_warmup_noise(np.ascontiguousarray(resampled)), False))
-                started = True
-        else:
-            # 以降のチャンクは逐次リサンプリングして投入
-            resampled = scipy.signal.resample_poly(pcm, _RESAMPLE_UP, _RESAMPLE_DOWN).astype(np.float32)
-            resampled = np.clip(resampled * VOLUME, -1.0, 1.0)
-            play_queue.put((np.ascontiguousarray(resampled), False))
-
-    # バッファが最小に達しないまま終了した場合（短いセグメント）
-    if not started and pre_buf:
-        combined = np.concatenate(pre_buf)
-        resampled = scipy.signal.resample_poly(combined, _RESAMPLE_UP, _RESAMPLE_DOWN).astype(np.float32)
-        resampled = np.clip(resampled * VOLUME, -1.0, 1.0)
-        play_queue.put((add_warmup_noise(np.ascontiguousarray(resampled)), False))
+    combined  = np.concatenate(pre_buf)
+    resampled = scipy.signal.resample_poly(combined, _RESAMPLE_UP, _RESAMPLE_DOWN).astype(np.float32)
+    resampled = np.clip(resampled * VOLUME, -1.0, 1.0)
+    play_queue.put((add_warmup_noise(np.ascontiguousarray(resampled)), False))
 
 # ---- システムプロンプト ----
 SYSTEM_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
@@ -1054,53 +1008,83 @@ def call_bedrock_and_speak(user_text, speaker):
         modelId=MODEL_ID, body=body
     )
 
-    buffer     = ""
-    segments   = []
-    first_sent = False
-    tts_queue = queue.Queue()
+    full_tokens = []
 
-    def tts_worker():
-        while True:
-            seg = tts_queue.get()
-            if seg is None:
-                break
-            _gcp_stream_segment(seg)
+    def bedrock_to_gcp():
+        """Bedrock ストリーミング出力を GCP テキスト入力リクエストに変換するジェネレーター。
+        Queue を介さず Bedrock → GCP を直接パイプすることで:
+          - gRPC の Exception iterating requests! を回避
+          - セグメント境界なく1ストリームで全文を合成（音声の連続性を確保）
+        """
+        # 設定リクエスト（最初に1回だけ）
+        yield texttospeech.StreamingSynthesizeRequest(
+            streaming_config=texttospeech.StreamingSynthesizeConfig(
+                voice=texttospeech.VoiceSelectionParams(language_code="ja-JP", name=VOICE_ID),
+            )
+        )
 
-    tts_thread = threading.Thread(target=tts_worker, daemon=True)
-    tts_thread.start()
-
-    for event in response["body"]:
-        chunk = json.loads(event["chunk"]["bytes"])
-        if chunk["type"] == "content_block_delta":
+        # Bedrock トークンを蓄積しながら適切な粒度でテキストリクエストを送信
+        buf        = ""
+        first_sent = False
+        for event in response["body"]:
+            chunk = json.loads(event["chunk"]["bytes"])
+            if chunk["type"] != "content_block_delta":
+                continue
             token = chunk["delta"]["text"]
             print(token, end="", flush=True)
-            buffer += token
+            full_tokens.append(token)
+            buf += token
 
-            should_split = False
-            if not first_sent and len(buffer) >= MIN_CHARS:
-                should_split = True
-            elif first_sent and buffer.endswith(SENTENCE_ENDINGS):
-                should_split = True
+            should_send = False
+            if not first_sent and len(buf) >= MIN_CHARS:
+                should_send = True
+            elif first_sent and buf.endswith(SENTENCE_ENDINGS):
+                should_send = True
 
-            if should_split:
-                seg = buffer.strip()
-                buffer = ""
-                if seg:
-                    segments.append(seg)
-                    first_sent = True
-                    tts_queue.put(seg)
+            if should_send and buf.strip():
+                yield texttospeech.StreamingSynthesizeRequest(
+                    input=texttospeech.StreamingSynthesisInput(text=buf.strip())
+                )
+                buf        = ""
+                first_sent = True
 
-    if buffer.strip():
-        segments.append(buffer.strip())
-        tts_queue.put(buffer.strip())
+        # 残りのバッファ
+        if buf.strip():
+            yield texttospeech.StreamingSynthesizeRequest(
+                input=texttospeech.StreamingSynthesisInput(text=buf.strip())
+            )
 
-    tts_queue.put(None)
-    tts_thread.join()
+    # GCP ストリーミング TTS: Bedrock→GCP 直接パイプで音声を受信しながら再生
+    gcp_client = texttospeech.TextToSpeechClient()
+    pre_buf    = []
+    pre_len    = 0
+    started    = False
 
-    # 終了マーカーを投入（play_queueが空でも確実に届く）
+    for r in gcp_client.streaming_synthesize(bedrock_to_gcp()):
+        if not r.audio_content:
+            continue
+        pcm = np.frombuffer(r.audio_content, dtype=np.int16).astype(np.float32) / 32768.0
+
+        if not started:
+            pre_buf.append(pcm)
+            pre_len += int(len(pcm) * _RESAMPLE_UP / _RESAMPLE_DOWN)
+            if pre_len >= _MIN_BUF_SAMPLES:
+                _flush_pre_buf(pre_buf)
+                pre_buf = []
+                started = True
+        else:
+            resampled = scipy.signal.resample_poly(pcm, _RESAMPLE_UP, _RESAMPLE_DOWN).astype(np.float32)
+            resampled = np.clip(resampled * VOLUME, -1.0, 1.0)
+            play_queue.put((np.ascontiguousarray(resampled), False))
+
+    # バッファが最小に達しないまま終了した場合（応答が短いとき）
+    if not started:
+        _flush_pre_buf(pre_buf)
+
+    # 終了マーカーを投入（play_queue が空でも確実に届く）
     play_queue.put((None, True))
 
-    full_response = "".join(segments)
+    full_response = "".join(full_tokens).strip()
     add_history("assistant", full_response)
     update_last_ai_response(full_response)
     print()
