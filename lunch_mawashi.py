@@ -114,6 +114,7 @@
 #   その他は v6 と完全に同一
 
 import asyncio
+import random
 import sounddevice as sd
 import numpy as np
 import boto3
@@ -181,8 +182,8 @@ USER_VOICE_THRESHOLD = 0.005
 
 # ---- AI発話後即答設定 ----
 AI_RESPONSE_WINDOW        = 1.5
-WAIT_FOR_TEXT_TIMEOUT     = 10.0
-IMMEDIATE_RESPONSE_SILENCE = 0.3   # 即答モード: この秒数無音が続いたら発話終了と判断して応答
+WAIT_FOR_TEXT_TIMEOUT     = 5.0
+IMMEDIATE_RESPONSE_SILENCE = 0.6   # 即答モード: この秒数無音が続いたら発話終了と判断して応答
 
 # ---- まわし固有設定 ----
 AI_NAME                  = "ぬい"
@@ -190,6 +191,17 @@ SILENCE_TRIGGER_SEC      = 8.0    # 沈黙検知で介入するまでの秒数
 NAMED_WAIT_SEC           = 10.0   # 指名後、返答を待つ秒数（AI発話終了後からカウント）
 NAMED_RESPONSE_WAIT      = 1.5    # 指名応答前に他の参加者が割り込める待機時間（秒）
 INTERVENTION_COOLDOWN    = 25.0   # 介入後、次の介入までの最短間隔（秒）
+
+# ---- フィラー設定 ----
+# 応答生成中に再生する短いつなぎフレーズ（Bedrockと並行再生）
+FILLER_TEXTS = [
+    "えーとね、",
+    "うんうん、",
+    "んー、",
+    "あー、",
+    "そっかそっか、",
+    "なるほどね、",
+]
 
 # ---- SpeexDSP AEC 設定 ----
 AEC_FRAME_SIZE    = CHUNK_SIZE               # 1024 samples = 64 ms
@@ -915,6 +927,32 @@ resemble_buffer_lock = threading.Lock()
 # ---- GCP TTS クライアント（サービスアカウント認証・起動時に1回だけ作成し使い回す） ----
 _tts_client = texttospeech.TextToSpeechClient()
 
+# ---- フィラーキャッシュ（起動時に合成済みPCMを保持） ----
+_filler_cache: list = []  # list of np.ndarray (raw PCM float32)
+
+def _presynthesize_fillers():
+    """起動時にFILLER_TEXTSを全件合成してキャッシュする。"""
+    global _filler_cache
+    _filler_cache = []
+    print("🔊 フィラーを事前合成中...")
+    for text in FILLER_TEXTS:
+        try:
+            pcm = _gcp_synthesize_pcm(_tts_client, text)
+            _filler_cache.append(pcm)
+            print(f"  ✅ {text}")
+        except Exception as e:
+            print(f"  ⚠️ 合成失敗: {text}: {e}")
+    print(f"✅ フィラーキャッシュ完了（{len(_filler_cache)}件）")
+
+def _enqueue_filler():
+    """キャッシュ済みフィラーをランダムに選んでplay_queueに積む（非ブロッキング）。"""
+    if not _filler_cache:
+        return
+    audio = random.choice(_filler_cache).copy()
+    audio = np.clip(audio * VOLUME, -1.0, 1.0)
+    audio = add_warmup_noise(np.ascontiguousarray(audio))
+    play_queue.put((np.ascontiguousarray(audio), False))
+
 # ---- AWS認証 ----
 def get_credentials():
     session = boto3.Session(profile_name=AWS_PROFILE)
@@ -1071,9 +1109,13 @@ def call_bedrock_and_speak(user_text, speaker):
 
     print(f"\n🤖 ぬい: ", end="", flush=True)
 
+    # Bedrock呼び出しを先に開始（内部でトークン生成が始まる）
     response = bedrock.invoke_model_with_response_stream(
         modelId=MODEL_ID, body=body
     )
+
+    # フィラーをplay_queueに積む（Bedrockストリーミング応答より先に再生される）
+    _enqueue_filler()
 
     full_tokens = []
 
@@ -1208,8 +1250,20 @@ def call_bedrock_deep_question(target):
     })
 
     try:
-        response = bedrock.invoke_model(modelId=MODEL_ID, body=body)
-        question = json.loads(response["body"].read())["content"][0]["text"].strip()
+        # Bedrockをバックグラウンドで呼びながらフィラーを再生
+        bedrock_result = [None]
+        def _call():
+            try:
+                bedrock_result[0] = bedrock.invoke_model(modelId=MODEL_ID, body=body)
+            except Exception as e:
+                bedrock_result[0] = e
+        t = threading.Thread(target=_call, daemon=True)
+        t.start()
+        _enqueue_filler()
+        t.join()
+        if isinstance(bedrock_result[0], Exception):
+            raise bedrock_result[0]
+        question = json.loads(bedrock_result[0]["body"].read())["content"][0]["text"].strip()
         print(f"\n💬 [{_ts()}] ぬい（深掘り）→{target}: {question}")
         add_history("assistant", question)
         update_last_ai_response(question)
@@ -1257,8 +1311,24 @@ def call_bedrock_named_response(named_person, their_text):
     })
 
     try:
-        response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
-        result_text = json.loads(response["body"].read())["content"][0]["text"].strip()
+        # 待機中にBedrockをバックグラウンドで呼び出す
+        print(f"  [{_ts()}] 指名応答: {NAMED_RESPONSE_WAIT}s 待機中（Bedrock並行呼び出し）...")
+        bedrock_result = [None]
+        def _call():
+            try:
+                bedrock_result[0] = bedrock.invoke_model(modelId=MODEL_ID, body=body)
+            except Exception as e:
+                bedrock_result[0] = e
+        t = threading.Thread(target=_call, daemon=True)
+        t.start()
+        time.sleep(NAMED_RESPONSE_WAIT)
+        if ai_speaking:
+            print(f"  [{_ts()}] 指名応答: 待機中にAI発話 → キャンセル")
+            return
+        t.join()
+        if isinstance(bedrock_result[0], Exception):
+            raise bedrock_result[0]
+        result_text = json.loads(bedrock_result[0]["body"].read())["content"][0]["text"].strip()
         start = result_text.find("{")
         end   = result_text.rfind("}") + 1
         if start == -1 or end == 0:
@@ -1266,16 +1336,12 @@ def call_bedrock_named_response(named_person, their_text):
         result = json.loads(result_text[start:end])
         if result.get("should_respond") and result.get("response"):
             resp = result["response"]
-            # 他の参加者が会話に入る時間を確保してから発話
-            print(f"  [{_ts()}] 指名応答: {NAMED_RESPONSE_WAIT}s 待機中...")
-            time.sleep(NAMED_RESPONSE_WAIT)
-            if ai_speaking:  # 待機中に誰かが話してAIが動いていたらキャンセル
-                print(f"  [{_ts()}] 指名応答: 待機中にAI発話 → キャンセル")
-                return
+            # フィラーをplay_queueに積んでから本文
+            _enqueue_filler()
             print(f"\n💬 [{_ts()}] ぬい（指名応答）← {named_person}: {resp}")
             add_history("assistant", resp)
             update_last_ai_response(resp)
-            _last_intervention_t = time.time()  # 指名応答もクールダウン対象
+            _last_intervention_t = time.time()
             enqueue_speech(resp, _tts_client, is_last=True)
         else:
             print(f"  [{_ts()}] 指名応答: スキップ")
@@ -1305,11 +1371,6 @@ def silence_monitor():
                     _last_intervention_t = time.time()
                 else:
                     fallback = last_speaker_name or named_speaker
-                    # 即答待機中はユーザー発話を優先して介入しない
-                    if _pending_immediate_text is not None:
-                        print(f"\n⏰ [{_ts()}] 指名待ちタイムアウトだが即答pending中 → 介入スキップ")
-                        named_wait_start = time.time()  # タイマーリセットして再待機
-                        continue
                     named_retry_count += 1
                     print(f"\n⏰ [{_ts()}] 指名待ちタイムアウト({waited:.1f}s) → {fallback} に再指名({named_retry_count}回目)")
                     named_waiting = False
@@ -1324,10 +1385,6 @@ def silence_monitor():
 
         # AI発話中は介入しない
         if ai_speaking:
-            continue
-
-        # 即答待機中はユーザー発話を優先して介入しない
-        if _pending_immediate_text is not None or wait_for_user_text:
             continue
 
         # 沈黙時間を計算: ユーザー最終発話 or AI発話終了 の遅い方を基準
@@ -1373,40 +1430,26 @@ def resemblyzer_monitor(do_cutin_callback):
             cutin_consec[0]   = 0
 
             if wait_for_user_text:
-                _now = time.time()
-                _elapsed_wait = _now - wait_for_user_text_time
-                # partialが届いている間はタイムアウトをリセット（長い発言でも待ち続ける）
-                _timeout_ref = max(wait_for_user_text_time, _last_speech_time)
-                if _now - _timeout_ref > WAIT_FOR_TEXT_TIMEOUT:
-                    _since_speech = (_now - _last_speech_time) if _last_speech_time > 0 else -1
-                    print(f"\n⏱️ wait_for_user_textタイムアウト → 通常モードに戻る"
-                          f" | 待機={_elapsed_wait:.1f}s"
-                          f" | pending={_pending_immediate_text is not None}"
-                          f" | last_speech前={_since_speech:.2f}s前")
+                if time.time() - wait_for_user_text_time > WAIT_FOR_TEXT_TIMEOUT:
+                    print("\n⏱️ wait_for_user_textタイムアウト → 通常モードに戻る")
                     wait_for_user_text      = False
                     _pending_immediate_text = None
 
                 # 即答モードB: _pending_immediate_text があり、
                 # 最後の transcript から IMMEDIATE_RESPONSE_SILENCE 秒経過 → 発話終了とみなして応答
-                elif _pending_immediate_text is not None:
-                    _since_speech = (_now - _last_speech_time) if _last_speech_time > 0 else -1
-                    if _last_speech_time > 0 and _since_speech >= IMMEDIATE_RESPONSE_SILENCE:
-                        text, spk = _pending_immediate_text
-                        _pending_immediate_text = None
-                        wait_for_user_text      = False
-                        print(f"\n⚡ AI発話後即答（発話終了検知）: [{spk}]: {text}"
-                              f" | 無音={_since_speech:.2f}s")
-                        if _main_loop is not None:
-                            _main_loop.call_soon_threadsafe(
-                                lambda t=text, s=spk: _main_loop.run_in_executor(
-                                    None, call_bedrock_and_speak, t, s
-                                )
+                if (_pending_immediate_text is not None
+                        and _last_speech_time > 0
+                        and time.time() - _last_speech_time >= IMMEDIATE_RESPONSE_SILENCE):
+                    text, spk = _pending_immediate_text
+                    _pending_immediate_text = None
+                    wait_for_user_text      = False
+                    print(f"\n⚡ AI発話後即答（発話終了検知）: [{spk}]: {text}")
+                    if _main_loop is not None:
+                        _main_loop.call_soon_threadsafe(
+                            lambda t=text, s=spk: _main_loop.run_in_executor(
+                                None, call_bedrock_and_speak, t, s
                             )
-                    else:
-                        print(f"\r  [即答待機] pending=あり 無音={_since_speech:.2f}s/{IMMEDIATE_RESPONSE_SILENCE}s 待機={_elapsed_wait:.1f}s", end="", flush=True)
-                else:
-                    _since_speech = (_now - _last_speech_time) if _last_speech_time > 0 else -1
-                    print(f"\r  [即答待機] pending=なし(transcript未着) 無音={_since_speech:.2f}s 待機={_elapsed_wait:.1f}s", end="", flush=True)
+                        )
 
             with resemble_buffer_lock:
                 if not resemble_buffer:
@@ -1415,14 +1458,13 @@ def resemblyzer_monitor(do_cutin_callback):
                 resemble_buffer.clear()
 
             elapsed_since_ai = time.time() - ai_speaking_ended_time
-            if (elapsed_since_ai > 0.3               # 残響デッドゾーン: 0.3秒待つ
-                    and elapsed_since_ai < AI_RESPONSE_WINDOW
+            if (elapsed_since_ai < AI_RESPONSE_WINDOW
                     and ai_speaking_ended_time > 0
                     and not wait_for_user_text
                     and not just_cutin):
                 vol = float(np.abs(samples).mean())
                 if vol > USER_VOICE_THRESHOLD:
-                    print(f"\n⚡ AI発話終了{elapsed_since_ai:.1f}秒後のユーザー発話検出 → 即答待機 (vol={vol:.4f})")
+                    print(f"\n⚡ AI発話終了{elapsed_since_ai:.1f}秒後のユーザー発話検出 → 即答待機")
                     wait_for_user_text      = True
                     wait_for_user_text_time = time.time()
             continue
@@ -1481,6 +1523,7 @@ async def main():
     aec_canceller.calibrate()
 
     resemblyzer_detector.calibrate(_tts_client)
+    _presynthesize_fillers()
 
     print("\n" + "=" * 50)
     print("キャリブレーション完了。サービスを開始しますか？")
@@ -1721,8 +1764,6 @@ async def main():
 
                 if just_cutin:
                     just_cutin = False
-                    wait_for_user_text      = False   # staleタイムアウト防止
-                    _pending_immediate_text = None
                     print(f"\n⚡ カットイン後即答: [{speaker_name}]: {user_text}")
                     await loop.run_in_executor(
                         None, call_bedrock_and_speak, user_text, speaker_name
@@ -1735,10 +1776,7 @@ async def main():
                     # resemblyzer_monitor が応答を発火する
                     global _pending_immediate_text
                     _pending_immediate_text = (user_text, speaker_name)
-                    _elapsed_since_wait = time.time() - wait_for_user_text_time
-                    print(f"\n⏳ 即答待機中 final到着 [{speaker_name}]: {user_text}"
-                          f" | 待機開始から={_elapsed_since_wait:.2f}s"
-                          f" | last_speech更新済み")
+                    print(f"\n⏳ 即答待機中（発話継続監視）: [{speaker_name}]: {user_text}")
                     return
 
                 print(f"\n👤 [{_ts()}][{speaker_name}/{speaker} {angle}°]: {user_text}")
