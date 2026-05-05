@@ -104,6 +104,7 @@
 #   その他は v6 と完全に同一
 
 import asyncio
+import subprocess
 import sounddevice as sd
 import numpy as np
 import boto3
@@ -134,7 +135,7 @@ SAMPLE_RATE          = 16000
 CHANNELS             = 6
 CHUNK_SIZE           = 1024
 REGION               = "ap-northeast-1"
-AWS_PROFILE          = "toro"
+AWS_PROFILE          = os.environ.get("AWS_PROFILE", "toro")
 MODEL_ID             = "apac.anthropic.claude-3-5-sonnet-20241022-v2:0"
 VOICE_ID             = "ja-JP-Chirp3-HD-Vindemiatrix"
 SENTENCE_ENDINGS     = ("。", "、", "？", "！", "?", "!", "\n")
@@ -143,7 +144,7 @@ MIN_CHARS            = 15
 CUTIN_MIN_CHARS      = 10
 CUTIN_RESUME_DELAY   = 0.4
 ECHO_MATCH_THRESHOLD = 0.2
-SPEAKER_WARMUP_MS    = 100
+SPEAKER_WARMUP_MS    = 0 #100
 
 # ---- Resemblyzer設定 ----
 RESEMBLE_THRESHOLD    = 0.68
@@ -163,8 +164,9 @@ CUTIN_CONSEC_COUNT   = 2
 USER_VOICE_THRESHOLD = 0.005
 
 # ---- AI発話後即答設定 ----
-AI_RESPONSE_WINDOW   = 1.5
-WAIT_FOR_TEXT_TIMEOUT = 5.0
+AI_RESPONSE_WINDOW        = 1.5
+WAIT_FOR_TEXT_TIMEOUT     = 5.0
+IMMEDIATE_RESPONSE_SILENCE = 0.6   # 即答モード: この秒数無音が続いたら発話終了と判断して応答
 
 # ---- SpeexDSP AEC 設定 ----
 AEC_FRAME_SIZE    = CHUNK_SIZE               # 1024 samples = 64 ms
@@ -445,11 +447,14 @@ def is_ai_echo(recognized_text, ai_text, threshold=ECHO_MATCH_THRESHOLD):
 
 # ---- スピーカー起動ノイズバースト ----
 def add_warmup_noise(audio):
-    n_samples    = int(SAMPLE_RATE * SPEAKER_WARMUP_MS / 1000)
+    n_samples = int(SAMPLE_RATE * SPEAKER_WARMUP_MS / 1000)
+    if n_samples <= 0:
+        return np.ascontiguousarray(audio.copy())
     noise        = np.ones(n_samples, dtype=np.float32)
-    fade_samples = int(SAMPLE_RATE * 0.01)
-    noise[:fade_samples]  = np.linspace(0, 1, fade_samples)
-    noise[-fade_samples:] = np.linspace(1, 0, fade_samples)
+    fade_samples = min(int(SAMPLE_RATE * 0.01), n_samples // 2)
+    if fade_samples > 0:
+        noise[:fade_samples]  = np.linspace(0, 1, fade_samples)
+        noise[-fade_samples:] = np.linspace(1, 0, fade_samples)
     result = np.concatenate([noise, audio])
     return np.ascontiguousarray(result.copy())
 
@@ -843,9 +848,11 @@ ai_speaking_start_time = 0.0   # AI発話開始時刻（カットイン抑制に
 ai_speaking_ended_time = 0.0
 just_cutin           = False
 cutin_in_progress    = False
-wait_for_user_text   = False
-wait_for_user_text_time = 0.0
-_last_speech_time    = 0.0   # 最後のtranscript（partial/final）到着時刻（judge_and_speak の中断判定用）
+wait_for_user_text        = False
+wait_for_user_text_time   = 0.0
+_last_speech_time         = 0.0   # 最後のtranscript（partial/final）到着時刻
+_pending_immediate_text   = None  # (text, speaker): 即答モードで発話終了待ち中のテキスト
+_main_loop                = None  # asyncio ループ（resemblyzer_monitor から応答発火に使用）
 resemble_buffer      = []
 resemble_buffer_lock = threading.Lock()
 
@@ -1149,7 +1156,7 @@ def judge_and_speak(user_text, speaker):
 
 # ---- Resemblyzer監視スレッド ----
 def resemblyzer_monitor(do_cutin_callback):
-    global wait_for_user_text, wait_for_user_text_time, just_cutin
+    global wait_for_user_text, wait_for_user_text_time, just_cutin, _pending_immediate_text
     accumulated       = np.array([], dtype=np.float32)
     cutin_cooldown    = [False]
     cutin_consec      = [0]
@@ -1165,7 +1172,24 @@ def resemblyzer_monitor(do_cutin_callback):
             if wait_for_user_text:
                 if time.time() - wait_for_user_text_time > WAIT_FOR_TEXT_TIMEOUT:
                     print("\n⏱️ wait_for_user_textタイムアウト → 通常モードに戻る")
-                    wait_for_user_text = False
+                    wait_for_user_text      = False
+                    _pending_immediate_text = None
+
+                # 即答モードB: _pending_immediate_text があり、
+                # 最後の transcript から IMMEDIATE_RESPONSE_SILENCE 秒経過 → 発話終了とみなして応答
+                if (_pending_immediate_text is not None
+                        and _last_speech_time > 0
+                        and time.time() - _last_speech_time >= IMMEDIATE_RESPONSE_SILENCE):
+                    text, spk = _pending_immediate_text
+                    _pending_immediate_text = None
+                    wait_for_user_text      = False
+                    print(f"\n⚡ AI発話後即答（発話終了検知）: [{spk}]: {text}")
+                    if _main_loop is not None:
+                        _main_loop.call_soon_threadsafe(
+                            lambda t=text, s=spk: _main_loop.run_in_executor(
+                                None, call_bedrock_and_speak, t, s
+                            )
+                        )
 
             with resemble_buffer_lock:
                 if not resemble_buffer:
@@ -1253,7 +1277,7 @@ async def main():
             "おはようござんす。きょうはよう頼んどくばい。"
             "わしは新上五島ガイドのぬいちゅうもんばい。"
             "今日いっちにち、どうぞよろしゅう頼んどくけん。"
-            "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。では最初に岡本さん"
+            "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。名前をよばれたら、はいここですここにいますと返事ばしてくれい。では最初に岡本さん"
         )
         print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
         speak_sync(greeting, _tts_client)
@@ -1320,6 +1344,8 @@ async def main():
     ).start()
 
     loop = asyncio.get_event_loop()
+    global _main_loop
+    _main_loop = loop
 
     access_key, secret_key, token = get_credentials()
 
@@ -1460,11 +1486,12 @@ async def main():
                     return
 
                 if wait_for_user_text:
-                    wait_for_user_text = False
-                    print(f"\n⚡ AI発話後即答: [{speaker}]: {user_text}")
-                    await loop.run_in_executor(
-                        None, call_bedrock_and_speak, user_text, speaker
-                    )
+                    # 即答モード: 発話終了を検知してから応答（B方式）
+                    # transcript を蓄積し、IMMEDIATE_RESPONSE_SILENCE 秒無音が続いたら
+                    # resemblyzer_monitor が応答を発火する
+                    global _pending_immediate_text
+                    _pending_immediate_text = (user_text, speaker)
+                    print(f"\n⏳ 即答待機中（発話継続監視）: [{speaker}]: {user_text}")
                     return
 
                 print(f"\n👤 [{speaker} {angle}°]: {user_text}")
@@ -1485,7 +1512,20 @@ async def main():
         MyHandler(stream.output_stream).handle_events(),
     )
 
+def ensure_aws_sso_login(profile: str):
+    """SSOトークンの有効性を確認し、期限切れなら aws sso login を実行する。"""
+    try:
+        subprocess.run(
+            ["aws", "sts", "get-caller-identity", "--profile", profile],
+            check=True, capture_output=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print(f"🔑 AWS SSO ログインが必要です（profile={profile}）...")
+        subprocess.run(["aws", "sso", "login", "--profile", profile], check=True)
+
+
 if __name__ == "__main__":
+    ensure_aws_sso_login(AWS_PROFILE)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
