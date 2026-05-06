@@ -185,9 +185,13 @@ MAX_DELAY_SAMPLES    = 8000
 # ---- 直接呼びかけキーワード ----
 DIRECT_CALL_KEYWORDS = ["ぬい", "ぬいちゃん", "脱い", "縫い", "抜い", "塗い"]
 
-# ---- 点呼設定 ----
-#GUEST_NAMES = ["岡本さん", "荒木さん", "はかまぎさん", "yanagihashiさん"]
-GUEST_NAMES = ["岡本さん", "小笠原さん", "山口さん", "じゅんさん"]
+# ---- 点呼設定（起動時にターミナルで入力） ----
+# 名前は起動時に入力する。デフォルトはフォールバック用。
+DEFAULT_NAMES = ["岡本さん", "小笠原さん", "山口さん", "じゅんさん"]
+SEAT_LABELS   = ["運転席", "助手席", "後部右", "後部左"]
+
+# 座席→名前マッピング（点呼で確定）
+speaker_names: dict = {}   # {"運転席": "岡本さん", ...}
 
 SEAT_RESPONSES = {
     "運転席": "運転手さんばいね。安全運転で、よう頼んどくばい。",
@@ -305,13 +309,8 @@ JUDGE_PROMPT = """あなたは五島列島の観光案内AI「ぬい」です。
 - すでに解決済みで追加情報不要
 
 判断に迷ったら介入しないでください。
-必ずJSON形式のみで返答してください。
-response は必ず2〜3文以内で簡潔に答えてください。
-response にXMLタグやSSMLタグ（<break>、<prosody>など）は一切使わないでください。
-{
-  "should_respond": true または false,
-  "response": "介入する場合の発言内容。五島弁のプレーンテキスト。しない場合は空文字"
-}"""
+介入すべきなら yes、すべきでないなら no の1語だけを出力してください。
+他の文字・記号・改行は一切出力しないでください。"""
 
 # ---- 話者角度定義 ----
 SPEAKER_ZONES = [
@@ -334,7 +333,8 @@ def get_speaker_from_angle(angle):
 # ---- 会話履歴管理 ----
 MAX_HISTORY  = 20
 HISTORY_DIR  = "history"
-HISTORY_FILE = os.path.join(HISTORY_DIR, "shared.json")
+HISTORY_FILE      = os.path.join(HISTORY_DIR, "shared.json")
+CALIBRATION_FILE  = os.path.join(HISTORY_DIR, "calibration.npz")
 os.makedirs(HISTORY_DIR, exist_ok=True)
 
 def load_history():
@@ -798,6 +798,46 @@ class ResemblyzerDetector:
             self.buffer.clear()
             self.sims.clear()
 
+    def load_from_file(self, path):
+        """保存済みキャリブレーション結果を読み込む。成功すればTrue。"""
+        global CUTIN_THRESHOLD, VAD_THRESHOLD
+        if not os.path.exists(path):
+            return False
+        try:
+            data = np.load(path)
+            with self.lock:
+                self.ref_emb   = data["ref_emb"].astype(np.float32)
+                self.threshold = float(data["threshold"])
+            CUTIN_THRESHOLD = float(data["cutin_threshold"])
+            VAD_THRESHOLD   = float(data["vad_threshold"])
+            print(f"✅ キャリブレーション読込: {path}")
+            print(f"   自動しきい値:     {self.threshold:.4f}")
+            print(f"   CUTIN_THRESHOLD:  {CUTIN_THRESHOLD:.4f}")
+            print(f"   VAD_THRESHOLD:    {VAD_THRESHOLD:.4f}")
+            return True
+        except Exception as e:
+            print(f"⚠️ キャリブレーション読込失敗: {e}")
+            return False
+
+    def save_to_file(self, path):
+        """キャリブレーション結果を保存する。"""
+        with self.lock:
+            if self.ref_emb is None:
+                return
+            ref_emb   = self.ref_emb.copy()
+            threshold = float(self.threshold)
+        try:
+            np.savez(
+                path,
+                ref_emb=ref_emb,
+                threshold=threshold,
+                cutin_threshold=float(CUTIN_THRESHOLD),
+                vad_threshold=float(VAD_THRESHOLD),
+            )
+            print(f"💾 キャリブレーション保存: {path}")
+        except Exception as e:
+            print(f"⚠️ キャリブレーション保存失敗: {e}")
+
 # ---- ReSpeaker初期化 ----
 VENDOR_ID  = 0x2886
 PRODUCT_ID = 0x0018
@@ -1096,9 +1136,12 @@ def call_bedrock_and_speak(user_text, speaker):
     update_last_ai_response(full_response)
     print()
 
-# ---- LLM判定：介入すべきか ----
+# ---- LLM判定：介入すべきか（B案: yes/no のみ → 本文は call_bedrock_and_speak）----
 def judge_and_speak(user_text, speaker):
-    """final transcript 到着時に即時呼び出す。バッファ・無音待ちなし。"""
+    """final transcript 到着時に即時呼び出す。
+    B案: 判定は yes/no のみを短い Bedrock 呼び出しで取得し、
+    yes なら本文生成はストリーミング経路 (call_bedrock_and_speak) に委譲する。
+    """
     if ai_speaking:
         return
 
@@ -1120,39 +1163,37 @@ def judge_and_speak(user_text, speaker):
 
     body = json.dumps({
         "anthropic_version": "bedrock-2023-05-31",
-        "max_tokens": 256,
+        "max_tokens": 4,
         "system": JUDGE_PROMPT,
         "messages": [{"role": "user", "content": judge_input}]
     })
     try:
         response    = bedrock.invoke_model(modelId=MODEL_ID, body=body)
         result_text = json.loads(response["body"].read())["content"][0]["text"]
-        print(f"📊 判定: {result_text}")
-        start = result_text.find("{")
-        end   = result_text.rfind("}") + 1
-        if start == -1 or end == 0:
-            return
-        result = json.loads(result_text[start:end])
+        decision    = result_text.strip().lower()
+        print(f"📊 判定: {decision!r}")
     except Exception as e:
         print(f"判定エラー: {e}")
         return
 
-    try:
-        if result.get("should_respond") and result.get("response"):
-            # 判定中に誰かが話していたら中止
-            if _last_speech_time > t_entry:
-                print("🔇 判定中に新発話を検出 → 中止")
-                return
-            response_text = result["response"]
-            print(f"\n💡 ぬい自発: {response_text}")
-            add_history("user",      f"[{speaker}] {user_text}")
-            add_history("assistant", response_text)
-            update_last_ai_response(response_text)
-            enqueue_speech(response_text, _tts_client, is_last=True)
-        else:
-            print("🔇 介入しない")
-    except Exception as e:
-        print(f"判定エラー: {e}")
+    should_respond = decision.startswith("yes")
+    if not should_respond:
+        print("🔇 介入しない")
+        return
+
+    # 判定中に誰かが話していたら中止
+    if _last_speech_time > t_entry:
+        print("🔇 判定中に新発話を検出 → 中止")
+        return
+
+    # AI発話中に割り込まれた場合も中止
+    if ai_speaking:
+        print("🔇 判定完了時にAI発話中 → 中止")
+        return
+
+    print(f"💡 介入決定 → 本文生成（streaming）")
+    # 本文生成・TTSはストリーミング経路に委譲（call_bedrock_and_speak が add_history する）
+    call_bedrock_and_speak(user_text, speaker)
 
 # ---- Resemblyzer監視スレッド ----
 def resemblyzer_monitor(do_cutin_callback):
@@ -1258,7 +1299,17 @@ async def main():
     # v7: echo_canceller.calibrate() → aec_canceller.calibrate()
     aec_canceller.calibrate()
 
-    resemblyzer_detector.calibrate(_tts_client)
+    # 前回のキャリブレーション結果を引き継ぐか確認
+    reuse_calib = False
+    if os.path.exists(CALIBRATION_FILE):
+        ans = input("前回のキャリブレーション結果を引き継ぎますか？ [Y/n]: ").strip().lower()
+        reuse_calib = ans != "n"
+
+    if reuse_calib and resemblyzer_detector.load_from_file(CALIBRATION_FILE):
+        print("⏭️ Resemblyzer キャリブレーションをスキップしました")
+    else:
+        resemblyzer_detector.calibrate(_tts_client)
+        resemblyzer_detector.save_to_file(CALIBRATION_FILE)
 
     print("\n" + "=" * 50)
     print("キャリブレーション完了。サービスを開始しますか？")
@@ -1270,21 +1321,31 @@ async def main():
             print("終了します。")
             return
 
+    # ---- 参加者名の入力 ----
+    print("\n📝 参加者の名前を入力してください（Enterでデフォルト名）:")
+    input_names = []
+    for i, seat in enumerate(SEAT_LABELS):
+        name = input(f"  {seat}の人の名前 [{DEFAULT_NAMES[i]}]: ").strip()
+        if not name:
+            name = DEFAULT_NAMES[i]
+        input_names.append(name)
+    print(f"  登録名: {', '.join(input_names)}")
+
     do_roll_call = input("点呼を実施しますか？ [Y/n]: ").strip().lower() != "n"
 
     if do_roll_call:
+        first_name = input_names[0]
         greeting = (
             "おはようござんす。きょうはよう頼んどくばい。"
             "わしは新上五島ガイドのぬいちゅうもんばい。"
             "今日いっちにち、どうぞよろしゅう頼んどくけん。"
-            "ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。名前をよばれたら、はいここですここにいますと返事ばしてくれい。では最初に岡本さん"
+            f"ほいじゃあ、さっそく点呼ばとらせてもろうてよかね？。名前をよばれたら、はいここですここにいますと返事ばしてくれい。では最初に{first_name}"
         )
         print(f"\n🤖 ぬい（開始挨拶）: {greeting}")
         speak_sync(greeting, _tts_client)
 
         print("\n📋 点呼シーケンス開始")
 
-        first_name = GUEST_NAMES[0]
         print(f"  👂 {first_name}の返答待ち（3秒）...")
         angles  = []
         t_start = time.time()
@@ -1295,13 +1356,14 @@ async def main():
         most_common_angle = Counter(angles).most_common(1)[0][0] if angles else 0
         seat              = get_speaker_from_angle(most_common_angle)
         response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
-        print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
+        speaker_names[seat] = first_name
+        print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat} → {first_name}")
         speak_sync(response_text, _tts_client)
         add_history("assistant", f"[点呼] {first_name}: 返答あり → {seat}")
         add_history("assistant", response_text)
         time.sleep(0.5)
 
-        for name in GUEST_NAMES[1:]:
+        for name in input_names[1:]:
             call_text = f"では{name}"
             print(f"\n📢 呼び出し: {call_text}")
             speak_sync(call_text, _tts_client)
@@ -1316,7 +1378,8 @@ async def main():
             most_common_angle = Counter(angles).most_common(1)[0][0] if angles else 0
             seat              = get_speaker_from_angle(most_common_angle)
             response_text     = SEAT_RESPONSES.get(seat, SEAT_RESPONSES["不明"])
-            print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat}")
+            speaker_names[seat] = name
+            print(f"  📍 検出角度: {most_common_angle}° → 座席: {seat} → {name}")
             speak_sync(response_text, _tts_client)
             add_history("assistant", f"[点呼] {name}: 返答あり → {seat}")
             add_history("assistant", response_text)
@@ -1327,6 +1390,8 @@ async def main():
         speak_sync(closing, _tts_client)
         add_history("assistant", closing)
     else:
+        for i, seat in enumerate(SEAT_LABELS):
+            speaker_names[seat] = input_names[i]
         greeting = (
             "おはようござんす。きょうはよう頼んどくばい。"
             "わしは新上五島ガイドのぬいちゅうもんばい。"
